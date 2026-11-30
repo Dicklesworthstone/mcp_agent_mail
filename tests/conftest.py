@@ -170,6 +170,20 @@ def isolated_env(tmp_path, monkeypatch):
                 storage_root.rmdir()
 
 
+@pytest.fixture
+def mail_operator_headers(isolated_env, monkeypatch) -> dict[str, str]:
+    """Explicit operator credentials for mail UI behavior tests, never an auth bypass."""
+    token = "test-ui-operator"
+    monkeypatch.setenv("HTTP_BEARER_TOKEN", token)
+    monkeypatch.setenv("HTTP_JWT_ENABLED", "false")
+    monkeypatch.setenv("HTTP_RBAC_ENABLED", "true")
+    monkeypatch.setenv("HTTP_RBAC_DEFAULT_ROLE", "admin")
+    monkeypatch.setenv("HTTP_RBAC_WRITER_ROLES", "admin,writer,write,tools,rw")
+    monkeypatch.setenv("HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED", "false")
+    clear_settings_cache()
+    return {"Authorization": f"Bearer {token}"}
+
+
 @pytest.fixture(autouse=True)
 def _global_resource_cleanup():
     """Best-effort global cleanup to avoid FD leaks under low ulimit.

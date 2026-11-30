@@ -166,7 +166,7 @@ Why it's useful
 
 How to use effectively
 1) Same repository
-   - Register an identity: call `ensure_project`, then `register_agent` using this repo's absolute path as `project_key`.
+   - Register an identity: call `ensure_project`, securely retain its one-time `project_token` for a new project, then `register_agent` using this repo's absolute path as `project_key`. Joining an existing project requires an authenticated member session, an existing member's `registration_token`, or the dedicated `project_token`; a project path alone is not a credential.
    - Reserve files before you edit: `file_reservation_paths(project_key, agent_name, ["src/**"], ttl_seconds=3600, exclusive=true)` to signal intent and avoid conflict.
    - Communicate with threads: use `send_message(..., thread_id="FEAT-123")`; check inbox with `fetch_inbox` and acknowledge with `acknowledge_message`.
    - Read fast: `resource://inbox/{Agent}?project=<abs-path>&limit=20&agent_token=<registration_token>` or `resource://thread/{id}?project=<abs-path>&agent=<Agent>&agent_token=<registration_token>&include_bodies=true` unless the current MCP session already authenticated as that agent.
@@ -373,7 +373,7 @@ Recommended (simple):
 
 ```bash
 scripts/run_server_with_token.sh
-# then open http://127.0.0.1:8765/mail
+# Access /mail through an authenticated operator session/proxy; see auth notes below.
 ```
 
 Advanced (manual commands):
@@ -385,9 +385,12 @@ uv run uvicorn mcp_agent_mail.http:create_app --factory --host 127.0.0.1 --port 
 ```
 
 Auth notes:
-- GET pages in the UI are not gated by the RBAC middleware (it classifies POSTed MCP calls only), but if you set a bearer token the separate BearerAuth middleware protects all routes by default.
-- For local dev, set `HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=true` (and optionally `HTTP_BEARER_TOKEN`), so localhost can load the UI without headers.
-- Health endpoints are always open at `/health/*`.
+
+- Every `/mail` route requires authorization, including HTML pages, archive previews/downloads, historical views, attachment routes, and JSON APIs. This gate remains active when RBAC is disabled. Localhost bypass does not unlock the web UI.
+- Project reads require `X-Agent-Mail-Agent-Token: <active-member-registration-token>` or `X-Agent-Mail-Project-Token: <project-token>` for the target project. Mutations, including overseer messages, require the dedicated project token. A member credential cannot administer its project or access another project.
+- When static bearer or JWT transport authentication is configured, supply a valid `Authorization: Bearer ...` header too. A reader transport role cannot mutate data even when a project token is supplied; ordinary writer credentials still need project authorization.
+- Global views, including `/mail`, unified inboxes, and shared Git commit history, require explicit operator authority: a verified JWT with role `admin`, or a valid static bearer with `HTTP_RBAC_DEFAULT_ROLE=admin`. The latter makes that bearer an instance-wide administrator secret; do not distribute it to ordinary agents. For browser navigation, use a trusted authenticating reverse proxy that injects the required headers after authenticating the human. Tokens are not accepted from query strings or cookies.
+- Cross-origin browser mutations are rejected. Health endpoints remain available at `/health/*`.
 
 ### Routes and what you can do
 
@@ -549,7 +552,7 @@ Agents can reply to overseer messages just like any other message, continuing th
 - **Storage**: Overseer messages are stored identically to agent-to-agent messages (Git + SQLite)
 - **Git History**: Fully auditable; message appears in `messages/YYYY/MM/{id}.md` with commit history
 - **Thread Continuity**: Can be part of existing threads or start new ones
-- **No Authentication Bypass**: The overseer compose form still requires proper HTTP server authentication (if enabled)
+- **Authorization**: Sending as `HumanOverseer` requires project administrator or explicit operator authority, even on localhost and when transport RBAC is disabled.
 
 #### Design Philosophy
 
@@ -656,12 +659,13 @@ Once messages exist, visit `/mail`, click your project, then open an agent inbox
 ### Security considerations
 
 - HTML sanitization: Only a conservative set of tags/attributes are allowed; CSS is filtered. Links are limited to http/https/mailto/data.
-- Auth: Use bearer token or JWT when exposing beyond localhost. For local dev, enable localhost bypass as noted above.
+- Auth: Use bearer token or JWT for network transport and project credentials for scoped access. The `/mail` authorization gate has no localhost exception.
 - Rate limiting (optional): Token-bucket limiter can be enabled; UI GET requests are light and unaffected by POST limits.
 
 ### Troubleshooting the UI
 
-- Blank page or 401 on localhost: Either unset `HTTP_BEARER_TOKEN` or set `HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=true`.
+- 401 on localhost: Supply valid authorization headers through an authenticated proxy or HTTP client. Disabling bearer authentication or enabling localhost bypass does not open `/mail`.
+- 403 with valid credentials: Check the transport role and project scope. Global views require an explicit operator; project mutations require the matching project token. Agent tokens never authorize project administration.
 - No projects listed: Create one with `ensure_project`.
 - Empty inbox: Verify recipient names match exactly and messages were sent to that agent.
 - Search returns nothing: Try simpler terms or the LIKE fallback (toggle scope/body).
@@ -2068,8 +2072,8 @@ Common variables you may set:
 | `HTTP_CORS_ALLOW_CREDENTIALS` | `false` | Allow credentials on CORS |
 | `HTTP_CORS_ALLOW_METHODS` | `*` | CSV of allowed methods or `*` |
 | `HTTP_CORS_ALLOW_HEADERS` | `*` | CSV of allowed headers or `*` |
-| `HTTP_BEARER_TOKEN` |  | Static bearer token (only when JWT disabled) |
-| `HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED` | `true` | Allow localhost requests without auth (dev convenience) |
+| `HTTP_BEARER_TOKEN` |  | Static transport bearer token; accepted independently of JWT |
+| `HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED` | `true` | Local MCP transport convenience; does not authorize `/mail` or grant project administration. Container default: `false`. |
 | `HTTP_OTEL_ENABLED` | `false` | Enable OpenTelemetry instrumentation |
 | `OTEL_SERVICE_NAME` | `mcp-agent-mail` | Service name for telemetry |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` |  | OTLP exporter endpoint URL |
@@ -2183,6 +2187,41 @@ This section has been removed to keep the README focused. See API Quick Referenc
 
 ## Security and ops
 
+### Project authorization and upgrading existing installations
+
+Project administration uses a dedicated random `project_token`. Only its SHA-256 digest is stored in the database. `ensure_project` (or `macro_start_session`) returns the plaintext token only when that call creates the project; concurrent callers and later lookups do not receive it. Retain it outside source control. The creation session is bound to the administrator capability, while subsequent agent registration binds only the agent identity. Agent tokens and agent session bindings never become project administrator credentials.
+
+An existing project requires proof of membership before `register_agent`, `create_agent_identity`, or a registration macro can create an identity. To onboard an agent without giving it administrator authority, an administrator or existing member registers the new identity and supplies only the returned `registration_token` to that agent. Updating or resuming an existing identity still requires that identity's credential.
+
+Existing databases are migrated with no administrator token assigned. They cannot be claimed by self-registering, even if the project has no agents. A server operator with local database access initializes or rotates a project's credential with:
+
+```bash
+uv run python -m mcp_agent_mail.cli projects rotate-token /absolute/project/path
+```
+
+The command prints one JSON object containing `project_token`. It uses the server's configured database; keep the output private. Rotation revokes the previous project token and its MCP administrator session bindings. Existing agent credentials remain separate. Project archive, unarchive, and hard-delete MCP calls use `project_token`; the local hard-delete command uses `--project-token` and still requires its explicit confirmation phrase.
+
+| Credential | Project reads | Register a new project member | Project archive/delete or web mutation |
+| :-- | :-- | :-- | :-- |
+| No credential / project path only | Denied | Denied for existing projects | Denied |
+| Active agent token / authenticated agent session | Within that project | Within that project | Denied |
+| Matching project token / authenticated project administrator session | Within that project | Within that project | Allowed, subject to transport role |
+| Explicit authenticated operator (`admin`) | Instance-wide | Instance-wide | Instance-wide |
+
+Public `standard` and `strict` snapshot exports remove agent credentials and project administrator digests. The lossless `archive` preset retains them for disaster recovery and must be treated as a private backup. Tool input/result logs redact credentials before rendering, including encoded output formats.
+
+Compose now requires a nonempty `HTTP_BEARER_TOKEN`, disables unauthenticated localhost transport, and publishes the service on host loopback (`127.0.0.1:8765`) by default. Set up authenticated access before deliberately publishing it on another interface.
+
+- Example project-scoped archive request (when transport bearer authentication is configured):
+
+```bash
+curl -H "Authorization: Bearer $AGENT_MAIL_TRANSPORT_TOKEN" \
+  -H "X-Agent-Mail-Agent-Token: $AGENT_MAIL_REGISTRATION_TOKEN" \
+  'http://127.0.0.1:8765/mail/archive/browser/PROJECT_SLUG/file?path=messages/FILE.md'
+```
+
+### Transport and operations
+
 - Transport
   - HTTP-only (Streamable HTTP). Place behind a reverse proxy (e.g., NGINX) with TLS termination for production
 - Auth
@@ -2190,7 +2229,7 @@ This section has been removed to keep the README focused. See API Quick Referenc
   - Static bearer token (`HTTP_BEARER_TOKEN`) is independent of JWT; when set, BearerAuth protects all routes (including UI). You may use it alone or together with JWT.
   - When JWKS is configured (`HTTP_JWT_JWKS_URL`), incoming JWTs must include a matching `kid` header; tokens without `kid` or with unknown `kid` are rejected
   - Starter RBAC (reader vs writer) using role configuration; see `HTTP_RBAC_*` settings
-  - Bearer-only RBAC note: when JWT is disabled, requests use `HTTP_RBAC_DEFAULT_ROLE` (default `reader`). That means non-localhost tool calls are read-only unless you set `HTTP_RBAC_DEFAULT_ROLE=writer`, disable RBAC (`HTTP_RBAC_ENABLED=false`), or switch to JWT roles. Localhost requests with `HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=true` are auto-elevated to writer.
+  - Bearer-only RBAC note: verified static bearer requests use `HTTP_RBAC_DEFAULT_ROLE` (default `reader`). Set `writer` for ordinary agent tool access. Explicit `admin` is instance-wide operator authority and should be reserved for a separate trusted operator deployment or issued JWT. Localhost convenience applies to MCP transport only; it does not bypass project credentials or the mandatory web UI authorization gate.
 - Reverse proxy + TLS (minimal example)
   - NGINX location block:
     ```nginx
@@ -2281,10 +2320,10 @@ Output format (all tools/resources):
 | Name | Signature | Returns | Notes |
 | :-- | :-- | :-- | :-- |
 | `health_check` | `health_check()` | `{status, environment, http_host, http_port, database_url}` | Lightweight readiness probe |
-| `ensure_project` | `ensure_project(human_key: str)` | `{id, slug, human_key, created_at}` | Idempotently creates/ensures project |
-| `register_agent` | `register_agent(project_key: str, program: str, model: str, name?: str, task_description?: str, attachments_policy?: str)` | Agent profile dict | Creates/updates agent; writes profile to Git |
+| `ensure_project` | `ensure_project(human_key: str, project_token?: str, registration_token?: str)` | `{id, slug, human_key, created_at, project_token?}` | Returns administrator token only to the creator; existing projects require project authorization |
+| `register_agent` | `register_agent(project_key: str, program: str, model: str, name?: str, task_description?: str, attachments_policy?: str, registration_token?: str, project_token?: str)` | Agent profile and `registration_token` | Requires project membership to create; existing identities require their own credential |
 | `whois` | `whois(project_key: str, agent_name: str, include_recent_commits?: bool, commit_limit?: int)` | Agent profile dict | Enriched profile for one agent (optionally includes recent commits) |
-| `create_agent_identity` | `create_agent_identity(project_key: str, program: str, model: str, name_hint?: str, task_description?: str, attachments_policy?: str)` | Agent profile dict | Always creates a new unique agent |
+| `create_agent_identity` | `create_agent_identity(project_key: str, program: str, model: str, name_hint?: str, task_description?: str, attachments_policy?: str, registration_token?: str, project_token?: str)` | Agent profile dict | Creates a new unique agent after project membership authorization |
 | `sweep_stale_agents` | `sweep_stale_agents(project_key: str, agent_name: str, threshold_seconds?: int, require_no_active_reservations?: bool, registration_token?: str)` | `{project_key, requested_by, threshold_seconds, retired[], retired_agents[], count}` | Authenticated project-scoped retirement; caller is excluded and active reservations block retirement by default |
 | `send_message` | `send_message(project_key: str, sender_name: str, to: list[str], subject: str, body_md: str, cc?: list[str], bcc?: list[str], attachment_paths?: list[str], convert_images?: bool, importance?: str, ack_required?: bool, thread_id?: str, auto_contact_if_blocked?: bool, sender_token?: str)` | `{deliveries: list, count: int, attachments?}` | Writes canonical + inbox/outbox, converts images. Non-absolute `attachment_paths` resolve relative to the project archive root. |
 | `reply_message` | `reply_message(project_key: str, message_id: int, sender_name: str, body_md: str, to?: list[str], cc?: list[str], bcc?: list[str], subject_prefix?: str, sender_token?: str)` | `{thread_id, reply_to, deliveries: list, count: int, attachments?}` | Preserves/creates thread, inherits flags |

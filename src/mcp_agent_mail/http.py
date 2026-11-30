@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import base64
 import contextlib
+import hashlib
 import hmac
 import importlib
 import json
@@ -15,6 +16,7 @@ from collections.abc import Buffer, MutableMapping
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol, SupportsIndex, SupportsInt, cast
+from urllib.parse import urlsplit
 
 import structlog
 import uvicorn
@@ -23,14 +25,18 @@ from fastapi.exception_handlers import http_exception_handler
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import text
+from sqlalchemy import or_, text
 from sqlalchemy.exc import NoResultFound
+from sqlmodel import select
+from starlette._utils import get_route_path
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.types import Receive, Scope, Send
 
 from .app import (
     _expire_stale_file_reservations,
     _format_cross_project_agent_address,
+    _project_admin_token_matches,
+    _project_member_token_matches,
     _sender_display_name,
     _tool_metrics_snapshot,
     build_mcp_server,
@@ -41,6 +47,7 @@ from .app import (
 )
 from .config import Settings, get_settings
 from .db import ensure_schema, get_session
+from .models import Agent, Message, Project
 from .storage import (
     ProjectArchive,
     archive_write_lock,
@@ -62,6 +69,23 @@ from .storage import (
     write_agent_profile,
     write_file_reservation_record,
 )
+
+
+def _mail_project_write_filter(request: Request, params: dict[str, Any]) -> str:
+    """Bind write queries to the live project capability, including after ID reuse.
+
+    Middleware rejects unauthorized requests before any handler runs. The SQL
+    guard keeps a row inserted or reassigned between that check and the actual
+    mutation from becoming an unauthorized target. ``p`` is the project alias
+    used by callers; no request text is interpolated into SQL.
+    """
+    if getattr(request.state, "agent_mail_operator", False):
+        return "1 = 1"
+    token = request.headers.get("x-agent-mail-project-token")
+    if not token:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
+    params["authorized_project_token_hash"] = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    return "p.admin_token_hash = :authorized_project_token_hash"
 
 
 async def _project_thread_rows(
@@ -281,6 +305,8 @@ async def _delete_messages_from_archive(
     recip_map: dict[int, list[str]],
     commit_message: str,
 ) -> int:
+    if not messages_to_delete:
+        return 0
     archive = await ensure_archive(settings, project_slug)
     git_paths_removed: list[str] = []
     seen_git_paths: set[str] = set()
@@ -755,7 +781,8 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint):
         if request.method == "OPTIONS":  # allow CORS preflight
             return await call_next(request)
-        if request.url.path.startswith("/health/") or request.url.path == "/api/health":
+        route_path = get_route_path(request.scope)
+        if route_path.startswith("/health/") or route_path == "/api/health":
             return await call_next(request)
         if _localhost_bypass_allowed(
             request,
@@ -765,7 +792,7 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         auth_header = request.headers.get("Authorization", "")
         expected_header = f"Bearer {self._token}"
         # Use constant-time comparison to prevent timing attacks
-        if hmac.compare_digest(auth_header, expected_header):
+        if hmac.compare_digest(auth_header.encode("utf-8"), expected_header.encode("utf-8")):
             return await call_next(request)
         # Static bearer did not match. If JWT auth is enabled, defer to the inner
         # JWT-validating middleware instead of rejecting here, so EITHER a valid
@@ -889,6 +916,11 @@ class SecurityAndRateLimitMiddleware(BaseHTTPMiddleware):
     @staticmethod
     def _classify_request(path: str, method: str, body_bytes: bytes) -> tuple[str, str | None]:
         """Return (kind, tool_name) where kind is 'tools'|'resources'|'other'."""
+        # UI authorization follows the route and HTTP method, never a JSON-RPC
+        # method supplied in its body. Otherwise a destructive UI request could
+        # disguise itself as a read-only tool call and bypass the writer check.
+        if path == "/mail" or path.startswith("/mail/"):
+            return ("resources", None) if method.upper() in {"GET", "HEAD"} else ("tools", None)
         if method.upper() != "POST":
             return "other", None
         if not body_bytes:
@@ -906,6 +938,168 @@ class SecurityAndRateLimitMiddleware(BaseHTTPMiddleware):
                 return "resources", None
             return "other", None
         return "other", None
+
+    @staticmethod
+    def _mail_origin_allowed(request: Request) -> bool:
+        """Reject browser requests that could spend an operator's credentials cross-site."""
+        if request.method.upper() in {"GET", "HEAD", "OPTIONS"}:
+            return True
+        fetch_site = request.headers.get("sec-fetch-site", "").lower()
+        if fetch_site in {"cross-site", "same-site"}:
+            return False
+        origin = request.headers.get("origin")
+        if origin is None:
+            return True  # Non-browser clients send explicit capability headers.
+        try:
+            supplied = urlsplit(origin)
+            target = urlsplit(str(request.url))
+            if supplied.scheme not in {"http", "https"} or not supplied.hostname:
+                return False
+            if supplied.username or supplied.password or supplied.path or supplied.query or supplied.fragment:
+                return False
+            supplied_port = supplied.port or (443 if supplied.scheme == "https" else 80)
+            target_port = target.port or (443 if target.scheme == "https" else 80)
+            return (supplied.scheme, supplied.hostname, supplied_port) == (
+                target.scheme, target.hostname, target_port,
+            )
+        except ValueError:
+            return False
+
+    @staticmethod
+    async def _mail_target_projects(request: Request, body_bytes: bytes) -> list[Project]:
+        """Resolve the exact objects a scoped UI request can access.
+
+        Unrecognized and aggregate routes have no project scope and therefore
+        remain operator-only. In particular, a Git commit may contain several
+        projects, so its diff cannot be authorized with one project's token.
+        """
+        path = get_route_path(request.scope).rstrip("/")
+        method = request.method.upper()
+        identifier: str | None = None
+        slug_only = False
+        statement = None
+        if method in {"GET", "HEAD"}:
+            archive_file = re.fullmatch(r"/mail/archive/browser/([^/]+)/(?:file|download)", path)
+            agent_list = re.fullmatch(r"/mail/api/projects/([^/]+)/agents", path)
+            if archive_file:
+                identifier, slug_only = archive_file[1], True
+            elif path in {
+                "/mail/archive/browser", "/mail/archive/timeline", "/mail/archive/network",
+                "/mail/archive/time-travel/snapshot",
+            }:
+                identifier, slug_only = request.query_params.get("project"), True
+            elif agent_list:
+                identifier = agent_list[1]
+            else:
+                project_page = re.fullmatch(
+                    r"/mail/([^/]+)(?:/(?:threads|search|file_reservations|attachments)"
+                    r"|/inbox/[^/]+|/message/[^/]+|/thread/[^/]+|/overseer/compose)?",
+                    path,
+                )
+                if project_page and project_page[1] not in {"api", "archive", "projects", "unified-inbox"}:
+                    identifier = project_page[1]
+        elif method == "POST":
+            project_action = re.fullmatch(
+                r"/mail/([^/]+)/(?:overseer/send|inbox/[^/]+/(?:mark-read|mark-all-read|delete-messages))",
+                path,
+            )
+            if project_action:
+                identifier = project_action[1]
+            elif path in {
+                "/mail/api/delete-messages", "/mail/api/retire-agent", "/mail/api/unretire-agent",
+                "/mail/api/archive-project", "/mail/api/unarchive-project",
+            }:
+                try:
+                    payload = json.loads(body_bytes)
+                except (ValueError, UnicodeDecodeError):
+                    return []
+                if not isinstance(payload, dict):
+                    return []
+                if path == "/mail/api/delete-messages":
+                    ids = payload.get("message_ids")
+                    if not isinstance(ids, list) or not 1 <= len(ids) <= 500:
+                        return []
+                    if any(type(mid) is not int or mid < 1 for mid in ids):
+                        return []
+                    statement = select(Project).join(
+                        Message, cast(Any, Message.project_id) == Project.id,
+                    ).where(cast(Any, Message.id).in_(ids)).distinct()
+                else:
+                    is_agent = path in {"/mail/api/retire-agent", "/mail/api/unretire-agent"}
+                    object_id = payload.get("agent_id" if is_agent else "project_id")
+                    if type(object_id) is not int or object_id < 1:
+                        return []
+                    if is_agent:
+                        statement = select(Project).join(
+                            Agent, cast(Any, Agent.project_id) == Project.id,
+                        ).where(cast(Any, Agent.id) == object_id)
+                    else:
+                        statement = select(Project).where(cast(Any, Project.id) == object_id)
+
+        if identifier:
+            # Match the eventual handler exactly. Archive paths use literal
+            # slugs; normal UI paths accept a literal slug or human_key. Never
+            # normalize an attacker-controlled path into a different project.
+            condition = cast(Any, Project.slug) == identifier
+            if not slug_only:
+                condition = or_(condition, cast(Any, Project.human_key) == identifier)
+            statement = select(Project).where(condition)
+        if statement is None:
+            return []
+        await ensure_schema()
+        async with get_session() as session:
+            projects = list((await session.execute(statement)).scalars().all())
+        # Ambiguous slug/human_key matches must never authorize a different
+        # project from the one selected by the handler's first-row lookup.
+        if identifier and len(projects) != 1:
+            return []
+        return projects
+
+    async def _authorize_mail_request(
+        self,
+        request: Request,
+        body_bytes: bytes,
+        *,
+        transport_authenticated: bool,
+        roles: set[str],
+        operator: bool,
+    ) -> JSONResponse | None:
+        """Enforce UI authentication, transport role, and object authorization."""
+        if not self._mail_origin_allowed(request):
+            return JSONResponse({"detail": "Forbidden"}, status_code=status.HTTP_403_FORBIDDEN)
+        if any(len(request.headers.getlist(name)) > 1 for name in (
+            "authorization", "x-agent-mail-project-token", "x-agent-mail-agent-token",
+        )):
+            return JSONResponse({"detail": "Ambiguous credentials"}, status_code=status.HTTP_401_UNAUTHORIZED)
+        transport_required = bool(self.settings.http.bearer_token or self._jwt_enabled)
+        if transport_required and not transport_authenticated:
+            return JSONResponse({"detail": "Unauthorized"}, status_code=status.HTTP_401_UNAUTHORIZED)
+
+        write = request.method.upper() not in {"GET", "HEAD"}
+        if transport_required:
+            can_write = bool(roles & self._writer_roles) or operator
+            can_read = bool(roles & self._reader_roles) or can_write
+            if (write and not can_write) or (not write and not can_read):
+                return JSONResponse({"detail": "Forbidden"}, status_code=status.HTTP_403_FORBIDDEN)
+        if operator:
+            return None
+
+        project_token = request.headers.get("x-agent-mail-project-token")
+        agent_token = request.headers.get("x-agent-mail-agent-token")
+        if not project_token and not agent_token:
+            code = status.HTTP_403_FORBIDDEN if transport_authenticated else status.HTTP_401_UNAUTHORIZED
+            return JSONResponse({"detail": "Project credential required"}, status_code=code)
+
+        projects = await self._mail_target_projects(request, body_bytes)
+        if not projects:
+            return JSONResponse({"detail": "Forbidden"}, status_code=status.HTTP_403_FORBIDDEN)
+        for project in projects:
+            if _project_admin_token_matches(project, project_token):
+                continue
+            if not write and await _project_member_token_matches(project, agent_token):
+                continue
+            return JSONResponse({"detail": "Forbidden"}, status_code=status.HTTP_403_FORBIDDEN)
+        return None
 
     @staticmethod
     def _coerce_rpm(value: object, default: int) -> int:
@@ -987,8 +1181,10 @@ class SecurityAndRateLimitMiddleware(BaseHTTPMiddleware):
                 self._cleanup_buckets(now)
                 self._last_cleanup = now
 
+        # Match the router's mount-relative path, including root_path deployments.
+        route_path = get_route_path(request.scope)
         # Allow CORS preflight and health endpoints
-        if request.method == "OPTIONS" or request.url.path.startswith("/health/") or request.url.path == "/api/health":
+        if request.method == "OPTIONS" or route_path.startswith("/health/") or route_path == "/api/health":
             return await call_next(request)
 
         # Only read/patch body for POST requests. GET (including SSE) must not receive http.request messages.
@@ -1009,18 +1205,28 @@ class SecurityAndRateLimitMiddleware(BaseHTTPMiddleware):
             except Exception:
                 body_bytes = b""
 
-        kind, tool_name = self._classify_request(request.url.path, request.method, body_bytes)
+        kind, tool_name = self._classify_request(route_path, request.method, body_bytes)
+
+        is_mail = route_path == "/mail" or route_path.startswith("/mail/")
+        auth_header = request.headers.get("Authorization", "")
+        static_token = self.settings.http.bearer_token or ""
+        static_authenticated = bool(static_token) and hmac.compare_digest(
+            auth_header.encode("utf-8"), f"Bearer {static_token}".encode("utf-8"),
+        )
+        transport_authenticated = static_authenticated
+        # A shared writer credential and the localhost convenience bypass are
+        # not server-wide administration capabilities. Operators must be
+        # explicitly provisioned by the server owner or a trusted JWT issuer.
+        operator = static_authenticated and self._default_role == "admin"
 
         # JWT auth (if enabled)
         if self._jwt_enabled:
-            auth_header = request.headers.get("Authorization", "")
             # #210: when JWT is enabled, a valid *static* bearer is still accepted
             # as the OR-alternative to a JWT (the outer BearerAuthMiddleware defers
             # Bearer requests here without distinguishing the two). Check it first so
             # static-bearer clients keep working once JWT is turned on; a static
             # bearer is treated exactly as it is when JWT is disabled (default role).
-            static_token = getattr(self.settings.http, "bearer_token", "") or ""
-            if static_token and hmac.compare_digest(auth_header, f"Bearer {static_token}"):
+            if static_authenticated:
                 roles = {self._default_role}
             else:
                 if not auth_header.startswith("Bearer "):
@@ -1031,6 +1237,7 @@ class SecurityAndRateLimitMiddleware(BaseHTTPMiddleware):
                     return JSONResponse({"detail": "Unauthorized"}, status_code=status.HTTP_401_UNAUTHORIZED)
                 claims = cast(dict[str, Any], claims_dict)
                 request.state.jwt_claims = claims
+                transport_authenticated = True
                 roles_raw = claims.get(self.settings.http.jwt_role_claim, [])
                 if isinstance(roles_raw, str):
                     roles = {roles_raw}
@@ -1038,25 +1245,38 @@ class SecurityAndRateLimitMiddleware(BaseHTTPMiddleware):
                     roles = {str(r) for r in roles_raw}
                 else:
                     roles = set()
+                operator = "admin" in roles
                 if not roles:
                     roles = {self._default_role}
         else:
             roles = {self._default_role}
             # Elevate localhost to writer when unauthenticated localhost is allowed
-            if _localhost_bypass_allowed(
+            if not is_mail and _localhost_bypass_allowed(
                 request,
                 allow_localhost=bool(getattr(self.settings.http, "allow_localhost_unauthenticated", False)),
             ):
                 roles.add("writer")
+
+        request.state.agent_mail_operator = operator
+        if is_mail:
+            denial = await self._authorize_mail_request(
+                request,
+                body_bytes,
+                transport_authenticated=transport_authenticated,
+                roles=roles,
+                operator=operator,
+            )
+            if denial is not None:
+                return denial
 
         # RBAC enforcement (skip for localhost when allowed)
         is_local_ok = _localhost_bypass_allowed(
             request,
             allow_localhost=bool(getattr(self.settings.http, "allow_localhost_unauthenticated", False)),
         )
-        if self._rbac_enabled and not is_local_ok and kind in {"tools", "resources"}:
+        if not is_mail and self._rbac_enabled and not is_local_ok and kind in {"tools", "resources"}:
             is_reader = bool(roles & self._reader_roles)
-            is_writer = bool(roles & self._writer_roles) or (not roles)
+            is_writer = bool(roles & self._writer_roles) or operator
             if kind == "resources":
                 pass  # readers allowed
             elif kind == "tools":
@@ -1089,7 +1309,12 @@ class SecurityAndRateLimitMiddleware(BaseHTTPMiddleware):
             if not allowed:
                 return JSONResponse({"detail": "Rate limit exceeded"}, status_code=status.HTTP_429_TOO_MANY_REQUESTS)
 
-        return await call_next(request)
+        response = await call_next(request)
+        if is_mail:
+            # Scoped credentials use custom headers, so shared caches cannot
+            # infer private content from Authorization alone.
+            response.headers["Cache-Control"] = "private, no-store"
+        return response
 
 
 async def readiness_check() -> None:
@@ -1608,14 +1833,10 @@ def build_http_app(settings: Settings, server=None) -> FastAPI:
         app_any = cast(Any, fastapi_app)
         app_any.add_middleware(RequestLoggingMiddleware)
 
-    # Unified JWT/RBAC and robust rate limiter middleware
-    if (
-        settings.http.rate_limit_enabled
-        or getattr(settings.http, "jwt_enabled", False)
-        or getattr(settings.http, "rbac_enabled", True)
-    ):
-        app_any = cast(Any, fastapi_app)
-        app_any.add_middleware(SecurityAndRateLimitMiddleware, settings=settings)
+    # UI object authorization is mandatory even if optional JWT, RBAC and
+    # rate-limiting features are disabled. Never omit this middleware.
+    app_any = cast(Any, fastapi_app)
+    app_any.add_middleware(SecurityAndRateLimitMiddleware, settings=settings)
     # Bearer auth for non-localhost only; allow localhost unauth optionally for seamless local dev
     if settings.http.bearer_token:
         from typing import Any as _Any, cast as _cast  # local type-only import
@@ -2249,6 +2470,7 @@ def build_http_app(settings: Settings, server=None) -> FastAPI:
                 async with get_session() as session:
                     placeholders = ','.join([f':mid{i}' for i in range(len(message_ids))])
                     id_params: dict[str, Any] = {f"mid{i}": mid for i, mid in enumerate(message_ids)}
+                    write_filter = _mail_project_write_filter(request, id_params)
 
                     # Fetch message metadata for Git cleanup
                     rows = await session.execute(
@@ -2259,7 +2481,7 @@ def build_http_app(settings: Settings, server=None) -> FastAPI:
                             FROM messages m
                             JOIN agents s ON s.id = m.sender_id
                             JOIN projects p ON p.id = m.project_id
-                            WHERE m.id IN ({placeholders})
+                            WHERE m.id IN ({placeholders}) AND {write_filter}
                             """
                         ),
                         id_params,
@@ -2269,6 +2491,16 @@ def build_http_app(settings: Settings, server=None) -> FastAPI:
                     if not messages_to_delete:
                         return JSONResponse({"success": True, "deleted_count": 0})
 
+                    # Do not widen the target set if a requested ID appears
+                    # after the metadata read, even inside an authorized project.
+                    placeholders = ','.join(f':mid{i}' for i in range(len(messages_to_delete)))
+                    id_params = {f"mid{i}": int(row[0]) for i, row in enumerate(messages_to_delete)}
+                    write_filter = _mail_project_write_filter(request, id_params)
+                    authorized_messages = (
+                        "SELECT m.id FROM messages m JOIN projects p ON p.id = m.project_id "
+                        f"WHERE m.id IN ({placeholders}) AND {write_filter}"
+                    )
+
                     # Collect recipients per message
                     recip_rows = await session.execute(
                         text(
@@ -2276,7 +2508,7 @@ def build_http_app(settings: Settings, server=None) -> FastAPI:
                             SELECT mr.message_id, a.name
                             FROM message_recipients mr
                             JOIN agents a ON a.id = mr.agent_id
-                            WHERE mr.message_id IN ({placeholders})
+                            WHERE mr.message_id IN ({authorized_messages})
                             """
                         ),
                         id_params,
@@ -2284,20 +2516,23 @@ def build_http_app(settings: Settings, server=None) -> FastAPI:
                     for rr in recip_rows.fetchall():
                         recip_map.setdefault(int(rr[0]), []).append(rr[1])
 
-                    for mrow in messages_to_delete:
-                        slug = str(mrow[4])
-                        messages_by_project.setdefault(slug, []).append(mrow)
-
                     # Delete from SQLite
                     await session.execute(
-                        text(f"DELETE FROM message_recipients WHERE message_id IN ({placeholders})"),
+                        text(f"DELETE FROM message_recipients WHERE message_id IN ({authorized_messages})"),
                         id_params,
                     )
                     del_result = await session.execute(
-                        text(f"DELETE FROM messages WHERE id IN ({placeholders})"),
+                        text(f"DELETE FROM messages WHERE id IN ({authorized_messages}) RETURNING id"),
                         id_params,
                     )
-                    deleted_count = int(getattr(del_result, "rowcount", 0) or 0)
+                    deleted_ids = {int(mid) for mid in del_result.scalars().all()}
+                    deleted_count = len(deleted_ids)
+                    # Only committed database deletions can authorize archive
+                    # cleanup. A revoked token may have produced zero deletions
+                    # even though the earlier metadata SELECT returned rows.
+                    for mrow in messages_to_delete:
+                        if int(mrow[0]) in deleted_ids:
+                            messages_by_project.setdefault(str(mrow[4]), []).append(mrow)
                     await session.commit()
 
                 settings = get_settings()
@@ -2351,8 +2586,16 @@ def build_http_app(settings: Settings, server=None) -> FastAPI:
                     agent = await session.get(Agent, agent_id)
                     if not agent:
                         raise HTTPException(status_code=404, detail="Agent not found")
-                    agent.retired_at = datetime.now(timezone.utc).replace(tzinfo=None)
-                    session.add(agent)
+                    params = {"aid": agent_id, "retired_at": datetime.now(timezone.utc).replace(tzinfo=None)}
+                    write_filter = _mail_project_write_filter(request, params)
+                    result = await session.execute(
+                        text(
+                            "UPDATE agents SET retired_at = :retired_at WHERE id = :aid "
+                            f"AND project_id IN (SELECT p.id FROM projects p WHERE {write_filter})"
+                        ), params,
+                    )
+                    if not getattr(result, "rowcount", 0):
+                        raise HTTPException(status_code=403, detail="Forbidden")
                     await session.commit()
 
                 return JSONResponse({"success": True, "agent_id": agent_id, "status": "retired"})
@@ -2376,8 +2619,16 @@ def build_http_app(settings: Settings, server=None) -> FastAPI:
                     agent = await session.get(Agent, agent_id)
                     if not agent:
                         raise HTTPException(status_code=404, detail="Agent not found")
-                    agent.retired_at = None
-                    session.add(agent)
+                    params = {"aid": agent_id}
+                    write_filter = _mail_project_write_filter(request, params)
+                    result = await session.execute(
+                        text(
+                            "UPDATE agents SET retired_at = NULL WHERE id = :aid "
+                            f"AND project_id IN (SELECT p.id FROM projects p WHERE {write_filter})"
+                        ), params,
+                    )
+                    if not getattr(result, "rowcount", 0):
+                        raise HTTPException(status_code=403, detail="Forbidden")
                     await session.commit()
 
                 return JSONResponse({"success": True, "agent_id": agent_id, "status": "active"})
@@ -2403,8 +2654,14 @@ def build_http_app(settings: Settings, server=None) -> FastAPI:
                     project = await session.get(Project, project_id)
                     if not project:
                         raise HTTPException(status_code=404, detail="Project not found")
-                    project.archived_at = datetime.now(timezone.utc).replace(tzinfo=None)
-                    session.add(project)
+                    params = {"pid": project_id, "archived_at": datetime.now(timezone.utc).replace(tzinfo=None)}
+                    write_filter = _mail_project_write_filter(request, params)
+                    result = await session.execute(
+                        text(f"UPDATE projects AS p SET archived_at = :archived_at WHERE p.id = :pid AND {write_filter}"),
+                        params,
+                    )
+                    if not getattr(result, "rowcount", 0):
+                        raise HTTPException(status_code=403, detail="Forbidden")
                     await session.commit()
 
                 return JSONResponse({"success": True, "project_id": project_id, "status": "archived"})
@@ -2428,8 +2685,13 @@ def build_http_app(settings: Settings, server=None) -> FastAPI:
                     project = await session.get(Project, project_id)
                     if not project:
                         raise HTTPException(status_code=404, detail="Project not found")
-                    project.archived_at = None
-                    session.add(project)
+                    params = {"pid": project_id}
+                    write_filter = _mail_project_write_filter(request, params)
+                    result = await session.execute(
+                        text(f"UPDATE projects AS p SET archived_at = NULL WHERE p.id = :pid AND {write_filter}"), params,
+                    )
+                    if not getattr(result, "rowcount", 0):
+                        raise HTTPException(status_code=403, detail="Forbidden")
                     await session.commit()
 
                 return JSONResponse({"success": True, "project_id": project_id, "status": "active"})
@@ -3166,8 +3428,9 @@ def build_http_app(settings: Settings, server=None) -> FastAPI:
 
                     # Use IN clause with parameter binding
                     placeholders = ','.join([f':mid{i}' for i in range(len(message_ids))])
-                    params = {"aid": aid, "now": now}
+                    params: dict[str, Any] = {"aid": aid, "pid": pid, "now": now}
                     params.update({f"mid{i}": mid for i, mid in enumerate(message_ids)})
+                    write_filter = _mail_project_write_filter(request, params)
 
                     result = await session.execute(
                         text(
@@ -3177,6 +3440,10 @@ def build_http_app(settings: Settings, server=None) -> FastAPI:
                             WHERE agent_id = :aid
                             AND message_id IN ({placeholders})
                             AND read_ts IS NULL
+                            AND EXISTS (
+                                SELECT 1 FROM agents a JOIN projects p ON p.id = a.project_id
+                                WHERE a.id = :aid AND p.id = :pid AND {write_filter}
+                            )
                             """
                         ),
                         params,
@@ -3201,7 +3468,7 @@ def build_http_app(settings: Settings, server=None) -> FastAPI:
                 raise HTTPException(status_code=500, detail=f"Failed to mark messages as read: {exc!s}") from exc
 
         @fastapi_app.post("/mail/{project}/inbox/{agent}/mark-all-read")
-        async def mark_all_messages_read(project: str, agent: str) -> JSONResponse:
+        async def mark_all_messages_read(project: str, agent: str, request: Request) -> JSONResponse:
             """Mark all messages for an agent as read."""
             await ensure_schema()
 
@@ -3234,16 +3501,22 @@ def build_http_app(settings: Settings, server=None) -> FastAPI:
                     # Mark all unread messages as read
                     # Use naive UTC datetime for SQLite compatibility
                     now = datetime.now(timezone.utc).replace(tzinfo=None)
+                    params: dict[str, Any] = {"aid": aid, "pid": pid, "now": now}
+                    write_filter = _mail_project_write_filter(request, params)
                     result = await session.execute(
                         text(
-                            """
+                            f"""
                             UPDATE message_recipients
                             SET read_ts = :now
                             WHERE agent_id = :aid
                             AND read_ts IS NULL
+                            AND EXISTS (
+                                SELECT 1 FROM agents a JOIN projects p ON p.id = a.project_id
+                                WHERE a.id = :aid AND p.id = :pid AND {write_filter}
+                            )
                             """
                         ),
-                        {"aid": aid, "now": now},
+                        params,
                     )
                     await session.commit()
 
@@ -3317,6 +3590,7 @@ def build_http_app(settings: Settings, server=None) -> FastAPI:
                     placeholders = ','.join([f':mid{i}' for i in range(len(message_ids))])
                     id_params: dict[str, Any] = {"pid": pid}
                     id_params.update({f"mid{i}": mid for i, mid in enumerate(message_ids)})
+                    write_filter = _mail_project_write_filter(request, id_params)
 
                     rows = await session.execute(
                         text(
@@ -3324,8 +3598,10 @@ def build_http_app(settings: Settings, server=None) -> FastAPI:
                             SELECT m.id, m.created_ts, m.subject, s.name AS sender_name
                             FROM messages m
                             JOIN agents s ON s.id = m.sender_id
+                            JOIN projects p ON p.id = m.project_id
                             WHERE m.project_id = :pid
                             AND m.id IN ({placeholders})
+                            AND {write_filter}
                             """
                         ),
                         id_params,
@@ -3336,16 +3612,26 @@ def build_http_app(settings: Settings, server=None) -> FastAPI:
                         return JSONResponse({"success": True, "deleted_count": 0})
 
                     # Collect recipient names per message for inbox path removal
+                    # Only rows selected from the authorized project may be
+                    # mutated. A mixed-project request must not erase another
+                    # project's recipient rows through the unscoped ID list.
+                    placeholders = ','.join(f':mid{i}' for i in range(len(messages_to_delete)))
+                    id_params = {"pid": pid, **{f"mid{i}": int(row[0]) for i, row in enumerate(messages_to_delete)}}
+                    write_filter = _mail_project_write_filter(request, id_params)
+                    authorized_messages = (
+                        "SELECT m.id FROM messages m JOIN projects p ON p.id = m.project_id "
+                        f"WHERE m.project_id = :pid AND m.id IN ({placeholders}) AND {write_filter}"
+                    )
                     recip_rows = await session.execute(
                         text(
                             f"""
                             SELECT mr.message_id, a.name
                             FROM message_recipients mr
                             JOIN agents a ON a.id = mr.agent_id
-                            WHERE mr.message_id IN ({placeholders})
+                            WHERE mr.message_id IN ({authorized_messages})
                             """
                         ),
-                        {f"mid{i}": mid for i, mid in enumerate(message_ids)},
+                        id_params,
                     )
                     for rr in recip_rows.fetchall():
                         recip_map.setdefault(int(rr[0]), []).append(rr[1])
@@ -3353,17 +3639,19 @@ def build_http_app(settings: Settings, server=None) -> FastAPI:
                     # Delete from SQLite: recipients first, then messages
                     await session.execute(
                         text(
-                            f"DELETE FROM message_recipients WHERE message_id IN ({placeholders})"
-                        ),
-                        {f"mid{i}": mid for i, mid in enumerate(message_ids)},
-                    )
-                    del_result = await session.execute(
-                        text(
-                            f"DELETE FROM messages WHERE project_id = :pid AND id IN ({placeholders})"
+                            f"DELETE FROM message_recipients WHERE message_id IN ({authorized_messages})"
                         ),
                         id_params,
                     )
-                    deleted_count = int(getattr(del_result, "rowcount", 0) or 0)
+                    del_result = await session.execute(
+                        text(
+                            f"DELETE FROM messages WHERE id IN ({authorized_messages}) RETURNING id"
+                        ),
+                        id_params,
+                    )
+                    deleted_ids = {int(mid) for mid in del_result.scalars().all()}
+                    deleted_count = len(deleted_ids)
+                    messages_to_delete = [row for row in messages_to_delete if int(row[0]) in deleted_ids]
                     await session.commit()
 
                 settings = get_settings()
@@ -3937,26 +4225,23 @@ def build_http_app(settings: Settings, server=None) -> FastAPI:
                     # Extract overseer_id for later use
                     overseer_id = overseer_row[0]
 
+                    message_params: dict[str, Any] = {
+                        "pid": project_id, "sid": overseer_id, "subj": subject, "body": full_body,
+                        "imp": "high", "tid": thread_id, "ts": now, "ack": False,
+                    }
+                    write_filter = _mail_project_write_filter(request, message_params)
                     result = await session.execute(
-                        text("""
+                        text(f"""
                             INSERT INTO messages (project_id, sender_id, subject, body_md, importance, thread_id, created_ts, ack_required)
-                            VALUES (:pid, :sid, :subj, :body, :imp, :tid, :ts, :ack)
+                            SELECT :pid, :sid, :subj, :body, :imp, :tid, :ts, :ack
+                            FROM projects p WHERE p.id = :pid AND {write_filter}
                             RETURNING id
                         """),
-                        {
-                            "pid": project_id,
-                            "sid": overseer_id,
-                            "subj": subject,
-                            "body": full_body,
-                            "imp": "high",  # Always high importance for overseer
-                            "tid": thread_id,
-                            "ts": now,
-                            "ack": False
-                        }
+                        message_params,
                     )
                     message_row = result.fetchone()
                     if not message_row:
-                        raise HTTPException(status_code=500, detail="Failed to create message")
+                        raise HTTPException(status_code=403, detail="Forbidden")
                     message_id = message_row[0]
 
                     # Insert recipients (optimized: bulk SELECT + bulk INSERT instead of N+1 queries)

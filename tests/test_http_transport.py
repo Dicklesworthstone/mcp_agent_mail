@@ -140,7 +140,7 @@ async def test_http_readiness_endpoint(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_http_lock_status_endpoint(isolated_env):
+async def test_http_lock_status_endpoint(mail_operator_headers):
     server = build_mcp_server()
     settings = _config.get_settings()
     app = build_http_app(settings, server)
@@ -153,7 +153,7 @@ async def test_http_lock_status_endpoint(isolated_env):
     metadata_path.write_text(json.dumps({"pid": 999_999, "created_ts": time.time() - 400}), encoding="utf-8")
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/api/locks")
         assert resp.status_code == 200
         payload = resp.json()

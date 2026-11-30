@@ -181,7 +181,7 @@ async def _setup_test_data(
 
 
 @pytest.mark.asyncio
-async def test_mail_unified_inbox_html(isolated_env):
+async def test_mail_unified_inbox_html(mail_operator_headers):
     """Test GET /mail returns HTML unified inbox."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -190,7 +190,7 @@ async def test_mail_unified_inbox_html(isolated_env):
     await _setup_test_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail")
         assert resp.status_code == 200
         assert "text/html" in resp.headers.get("content-type", "")
@@ -199,14 +199,14 @@ async def test_mail_unified_inbox_html(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_mail_footer_shows_current_year(isolated_env):
+async def test_mail_footer_shows_current_year(mail_operator_headers):
     """The shared footer is stamped with the render-time year, not a hardcoded one (GH #276)."""
     settings = _config.get_settings()
     app = build_http_app(settings, build_mcp_server())
     await _setup_test_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         years = {datetime.now(timezone.utc).year}
         resp = await client.get("/mail")
         years.add(datetime.now(timezone.utc).year)  # tolerate a New Year rollover mid-request
@@ -217,7 +217,7 @@ async def test_mail_footer_shows_current_year(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_mail_unified_inbox_api(isolated_env):
+async def test_mail_unified_inbox_api(mail_operator_headers):
     """Test GET /mail/api/unified-inbox returns JSON."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -226,7 +226,7 @@ async def test_mail_unified_inbox_api(isolated_env):
     await _setup_test_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/api/unified-inbox")
         assert resp.status_code == 200
         data = resp.json()
@@ -234,7 +234,7 @@ async def test_mail_unified_inbox_api(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_mail_unified_inbox_api_disambiguates_external_sender(isolated_env):
+async def test_mail_unified_inbox_api_disambiguates_external_sender(mail_operator_headers):
     """Unified inbox JSON should preserve external sender origin."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -243,7 +243,7 @@ async def test_mail_unified_inbox_api_disambiguates_external_sender(isolated_env
     data = await _setup_test_data(settings, include_cross_project_sender=True)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/api/unified-inbox")
         assert resp.status_code == 200
         payload = resp.json()
@@ -254,7 +254,7 @@ async def test_mail_unified_inbox_api_disambiguates_external_sender(isolated_env
 
 
 @pytest.mark.asyncio
-async def test_mail_unified_inbox_alternate_route(isolated_env):
+async def test_mail_unified_inbox_alternate_route(mail_operator_headers):
     """Test GET /mail/unified-inbox alternate route."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -263,7 +263,7 @@ async def test_mail_unified_inbox_alternate_route(isolated_env):
     await _setup_test_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/unified-inbox")
         assert resp.status_code == 200
         assert "text/html" in resp.headers.get("content-type", "")
@@ -275,7 +275,7 @@ async def test_mail_unified_inbox_alternate_route(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_mail_projects_list(isolated_env):
+async def test_mail_projects_list(mail_operator_headers):
     """Test GET /mail/projects returns project listing."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -284,7 +284,7 @@ async def test_mail_projects_list(isolated_env):
     await _setup_test_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/projects")
         assert resp.status_code == 200
         assert "text/html" in resp.headers.get("content-type", "")
@@ -298,7 +298,7 @@ async def test_mail_projects_list(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_mail_project_view(isolated_env):
+async def test_mail_project_view(mail_operator_headers):
     """Test GET /mail/{project} returns project view."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -307,14 +307,14 @@ async def test_mail_project_view(isolated_env):
     await _setup_test_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/test-proj")
         assert resp.status_code == 200
         assert "text/html" in resp.headers.get("content-type", "")
 
 
 @pytest.mark.asyncio
-async def test_mail_project_view_with_search(isolated_env):
+async def test_mail_project_view_with_search(mail_operator_headers):
     """Test GET /mail/{project}?q=search returns filtered results."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -323,13 +323,13 @@ async def test_mail_project_view_with_search(isolated_env):
     await _setup_test_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/test-proj", params={"q": "urgent"})
         assert resp.status_code == 200
 
 
 @pytest.mark.asyncio
-async def test_mail_project_view_nonexistent(isolated_env):
+async def test_mail_project_view_nonexistent(mail_operator_headers):
     """Test GET /mail/{project} with nonexistent project."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -338,7 +338,7 @@ async def test_mail_project_view_nonexistent(isolated_env):
     await ensure_schema()
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/nonexistent-project")
         # Should return 404 or show empty page
         assert resp.status_code in (200, 404)
@@ -350,7 +350,7 @@ async def test_mail_project_view_nonexistent(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_mail_agent_inbox(isolated_env):
+async def test_mail_agent_inbox(mail_operator_headers):
     """Test GET /mail/{project}/inbox/{agent} returns agent inbox."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -359,7 +359,7 @@ async def test_mail_agent_inbox(isolated_env):
     await _setup_test_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/test-proj/inbox/BlueLake")
         assert resp.status_code == 200
         assert "text/html" in resp.headers.get("content-type", "")
@@ -368,7 +368,7 @@ async def test_mail_agent_inbox(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_mail_agent_inbox_pagination(isolated_env):
+async def test_mail_agent_inbox_pagination(mail_operator_headers):
     """Test inbox pagination with page parameter."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -377,13 +377,13 @@ async def test_mail_agent_inbox_pagination(isolated_env):
     await _setup_test_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/test-proj/inbox/BlueLake", params={"page": 1, "limit": 10})
         assert resp.status_code == 200
 
 
 @pytest.mark.asyncio
-async def test_mail_agent_inbox_nonexistent_agent(isolated_env):
+async def test_mail_agent_inbox_nonexistent_agent(mail_operator_headers):
     """Test inbox for nonexistent agent."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -392,7 +392,7 @@ async def test_mail_agent_inbox_nonexistent_agent(isolated_env):
     await _setup_test_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/test-proj/inbox/NonexistentAgent")
         # Should return 404 or empty inbox
         assert resp.status_code in (200, 404)
@@ -404,7 +404,7 @@ async def test_mail_agent_inbox_nonexistent_agent(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_mail_message_detail(isolated_env):
+async def test_mail_message_detail(mail_operator_headers):
     """Test GET /mail/{project}/message/{mid} returns message detail."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -413,7 +413,7 @@ async def test_mail_message_detail(isolated_env):
     data = await _setup_test_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         mid = data["message_ids"][0]
         resp = await client.get(f"/mail/test-proj/message/{mid}")
         assert resp.status_code == 200
@@ -423,7 +423,7 @@ async def test_mail_message_detail(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_mail_message_and_thread_views_disambiguate_external_sender(isolated_env):
+async def test_mail_message_and_thread_views_disambiguate_external_sender(mail_operator_headers):
     """Dedicated HTML views should show the external sender's origin."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -433,7 +433,7 @@ async def test_mail_message_and_thread_views_disambiguate_external_sender(isolat
     cross_message_id = data["cross_project_message_id"]
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         message_resp = await client.get(f"/mail/test-proj/message/{cross_message_id}")
         assert message_resp.status_code == 200
         assert "BlueLake@source-proj" in message_resp.text
@@ -448,7 +448,7 @@ async def test_mail_message_and_thread_views_disambiguate_external_sender(isolat
 
 
 @pytest.mark.asyncio
-async def test_mail_message_detail_nonexistent(isolated_env):
+async def test_mail_message_detail_nonexistent(mail_operator_headers):
     """Test message detail for nonexistent message ID."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -457,7 +457,7 @@ async def test_mail_message_detail_nonexistent(isolated_env):
     await _setup_test_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/test-proj/message/99999")
         # Server may return 200 with "not found" HTML page or 404
         assert resp.status_code in (200, 404)
@@ -469,7 +469,7 @@ async def test_mail_message_detail_nonexistent(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_mail_mark_read_single(isolated_env):
+async def test_mail_mark_read_single(mail_operator_headers):
     """Test POST /mail/{project}/inbox/{agent}/mark-read marks message as read."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -478,7 +478,7 @@ async def test_mail_mark_read_single(isolated_env):
     data = await _setup_test_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         mid = data["message_ids"][0]
         # Server expects JSON body
         resp = await client.post(
@@ -490,7 +490,7 @@ async def test_mail_mark_read_single(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_mail_mark_all_read(isolated_env):
+async def test_mail_mark_all_read(mail_operator_headers):
     """Test POST /mail/{project}/inbox/{agent}/mark-all-read marks all as read."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -499,7 +499,7 @@ async def test_mail_mark_all_read(isolated_env):
     await _setup_test_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.post("/mail/test-proj/inbox/BlueLake/mark-all-read")
         # Should redirect or return success
         assert resp.status_code in (200, 302, 303)
@@ -511,7 +511,7 @@ async def test_mail_mark_all_read(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_mail_thread_view(isolated_env):
+async def test_mail_thread_view(mail_operator_headers):
     """Test GET /mail/{project}/thread/{thread_id} returns thread view."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -520,14 +520,14 @@ async def test_mail_thread_view(isolated_env):
     await _setup_test_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/test-proj/thread/thread-1")
         assert resp.status_code == 200
         assert "text/html" in resp.headers.get("content-type", "")
 
 
 @pytest.mark.asyncio
-async def test_mail_thread_view_nonexistent(isolated_env):
+async def test_mail_thread_view_nonexistent(mail_operator_headers):
     """Test thread view for nonexistent thread."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -536,7 +536,7 @@ async def test_mail_thread_view_nonexistent(isolated_env):
     await _setup_test_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/test-proj/thread/nonexistent-thread")
         # Should return 200 with empty or 404
         assert resp.status_code in (200, 404)
@@ -548,7 +548,7 @@ async def test_mail_thread_view_nonexistent(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_mail_search_page(isolated_env):
+async def test_mail_search_page(mail_operator_headers):
     """Test GET /mail/{project}/search returns search interface."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -557,7 +557,7 @@ async def test_mail_search_page(isolated_env):
     await _setup_test_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         # Search route may require a query parameter
         resp = await client.get("/mail/test-proj/search", params={"q": ""})
         # Accept 200 (success) or 422 (validation) if route requires non-empty query
@@ -565,7 +565,7 @@ async def test_mail_search_page(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_mail_search_with_query(isolated_env):
+async def test_mail_search_with_query(mail_operator_headers):
     """Test search with query parameter."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -574,7 +574,7 @@ async def test_mail_search_with_query(isolated_env):
     await _setup_test_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/test-proj/search", params={"q": "urgent"})
         assert resp.status_code == 200
 
@@ -585,7 +585,7 @@ async def test_mail_search_with_query(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_mail_file_reservations_view(isolated_env):
+async def test_mail_file_reservations_view(mail_operator_headers):
     """Test GET /mail/{project}/file_reservations returns reservations view."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -594,7 +594,7 @@ async def test_mail_file_reservations_view(isolated_env):
     await _setup_test_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/test-proj/file_reservations")
         assert resp.status_code == 200
         assert "text/html" in resp.headers.get("content-type", "")
@@ -606,7 +606,7 @@ async def test_mail_file_reservations_view(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_mail_attachments_view(isolated_env):
+async def test_mail_attachments_view(mail_operator_headers):
     """Test GET /mail/{project}/attachments returns attachments browser."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -615,7 +615,7 @@ async def test_mail_attachments_view(isolated_env):
     await _setup_test_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/test-proj/attachments")
         assert resp.status_code == 200
         assert "text/html" in resp.headers.get("content-type", "")
@@ -627,7 +627,7 @@ async def test_mail_attachments_view(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_mail_overseer_compose(isolated_env):
+async def test_mail_overseer_compose(mail_operator_headers):
     """Test GET /mail/{project}/overseer/compose returns compose form."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -636,7 +636,7 @@ async def test_mail_overseer_compose(isolated_env):
     await _setup_test_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/test-proj/overseer/compose")
         assert resp.status_code == 200
         assert "text/html" in resp.headers.get("content-type", "")
@@ -645,7 +645,7 @@ async def test_mail_overseer_compose(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_mail_overseer_send(isolated_env):
+async def test_mail_overseer_send(mail_operator_headers):
     """Test POST /mail/{project}/overseer/send sends message."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -654,7 +654,7 @@ async def test_mail_overseer_send(isolated_env):
     await _setup_test_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         # Server expects JSON body
         resp = await client.post(
             "/mail/test-proj/overseer/send",
@@ -670,7 +670,7 @@ async def test_mail_overseer_send(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_mail_overseer_send_missing_fields(isolated_env):
+async def test_mail_overseer_send_missing_fields(mail_operator_headers):
     """Test overseer send with missing required fields."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -679,7 +679,7 @@ async def test_mail_overseer_send_missing_fields(isolated_env):
     await _setup_test_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         # Server expects JSON - missing subject and body_md
         resp = await client.post(
             "/mail/test-proj/overseer/send",
@@ -695,7 +695,7 @@ async def test_mail_overseer_send_missing_fields(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_mail_xss_in_search_query(isolated_env):
+async def test_mail_xss_in_search_query(mail_operator_headers):
     """Test that XSS in search query is escaped."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -704,7 +704,7 @@ async def test_mail_xss_in_search_query(isolated_env):
     await _setup_test_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         xss_payload = "<script>alert('xss')</script>"
         resp = await client.get("/mail/test-proj/search", params={"q": xss_payload})
         assert resp.status_code == 200
@@ -713,7 +713,7 @@ async def test_mail_xss_in_search_query(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_mail_xss_in_project_name(isolated_env):
+async def test_mail_xss_in_project_name(mail_operator_headers):
     """Test that XSS in project name path is handled safely."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -722,7 +722,7 @@ async def test_mail_xss_in_project_name(isolated_env):
     await ensure_schema()
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         xss_payload = "<script>alert('xss')</script>"
         resp = await client.get(f"/mail/{xss_payload}")
         # Should handle gracefully without executing script
@@ -737,7 +737,7 @@ async def test_mail_xss_in_project_name(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_mail_api_locks_empty(isolated_env):
+async def test_mail_api_locks_empty(mail_operator_headers):
     """Test GET /mail/api/locks with no locks."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -746,7 +746,7 @@ async def test_mail_api_locks_empty(isolated_env):
     await ensure_schema()
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/api/locks")
         assert resp.status_code == 200
         data = resp.json()

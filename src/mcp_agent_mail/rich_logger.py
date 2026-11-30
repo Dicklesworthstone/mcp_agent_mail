@@ -64,9 +64,24 @@ class ToolCallContext:
         return self._created_at.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
 
+def _redact_credentials(data: Any) -> Any:
+    """Copy structured log data without reusable credentials or their verifiers."""
+    if isinstance(data, dict):
+        sanitized = {}
+        for key, value in data.items():
+            normalized = str(key).lower().replace("-", "_")
+            sensitive = normalized in {"token", "secret", "password", "authorization", "cookie", "set_cookie"}
+            sensitive = sensitive or normalized.endswith(("_token", "_token_hash", "_secret", "_password"))
+            sanitized[key] = "[REDACTED]" if sensitive else _redact_credentials(value)
+        return sanitized
+    if isinstance(data, (list, tuple)):
+        return [_redact_credentials(item) for item in data]
+    return data
+
+
 def _safe_json_format(data: Any, max_length: int = 2000) -> str:
-    """Format data as JSON with truncation."""
-    json_str = json.dumps(data, indent=2, default=str, ensure_ascii=False)
+    """Format data as JSON, redacting credentials before truncation."""
+    json_str = json.dumps(_redact_credentials(data), indent=2, default=str, ensure_ascii=False)
     if len(json_str) > max_length:
         json_str = json_str[:max_length] + "\n... (truncated)"
     return json_str

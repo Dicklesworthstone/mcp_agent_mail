@@ -264,7 +264,7 @@ def _touch_bundle_files(bundle_root: Path, base: float) -> None:
 
 
 @pytest.mark.asyncio
-async def test_isomorphism_e2e_suite(isolated_env, tmp_path: Path, monkeypatch) -> None:
+async def test_isomorphism_e2e_suite(mail_operator_headers, tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("WORKTREES_ENABLED", "1")
     monkeypatch.setenv("INLINE_IMAGE_MAX_BYTES", "1024")
     # The suite attaches files from pytest's absolute tmp_path, so opt into
@@ -643,7 +643,7 @@ async def test_isomorphism_e2e_suite(isolated_env, tmp_path: Path, monkeypatch) 
         # HTTP search: FTS then fallback by dropping the FTS table.
         app = build_http_app(get_settings(), server=server)
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http_client:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as http_client:
             fts_resp = await http_client.get(f"/mail/{alpha_key}", params={"q": "Launch"})
             fts_html = fts_resp.text
             fts_summary = _parse_search_html(fts_html)
@@ -652,7 +652,7 @@ async def test_isomorphism_e2e_suite(isolated_env, tmp_path: Path, monkeypatch) 
             await session.execute(text("DROP TABLE IF EXISTS fts_messages"))
             await session.commit()
 
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http_client:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as http_client:
             like_resp = await http_client.get(f"/mail/{alpha_key}", params={"q": "\"Launch"})
             like_html = like_resp.text
             like_summary = _parse_search_html(like_html)

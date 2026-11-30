@@ -594,6 +594,33 @@ def test_scrub_snapshot_pseudonymizes_and_clears(tmp_path: Path) -> None:
     assert "download_url" not in attachments[0]
 
 
+@pytest.mark.parametrize("preset", ["standard", "strict", "archive"])
+def test_scrub_snapshot_removes_credentials_only_from_public_exports(tmp_path: Path, preset: str) -> None:
+    snapshot = _build_snapshot(tmp_path)
+    agent_token = "agent-registration-secret-" + "z" * 32
+    admin_digest = "a" * 64
+    with sqlite3.connect(snapshot) as conn:
+        conn.execute("ALTER TABLE agents ADD COLUMN registration_token TEXT")
+        conn.execute("ALTER TABLE projects ADD COLUMN admin_token_hash TEXT")
+        conn.execute("UPDATE agents SET registration_token = ?", (agent_token,))
+        conn.execute("UPDATE projects SET admin_token_hash = ?", (admin_digest,))
+
+    scrub_snapshot(snapshot, preset=preset)
+
+    with sqlite3.connect(snapshot) as conn:
+        exported_agent = conn.execute("SELECT registration_token FROM agents").fetchone()[0]
+        exported_project = conn.execute("SELECT admin_token_hash FROM projects").fetchone()[0]
+    if preset == "archive":
+        assert exported_agent == agent_token
+        assert exported_project == admin_digest
+    else:
+        assert exported_agent is None
+        assert exported_project is None
+        # Cleared credentials must also disappear from SQLite's unused bytes.
+        assert agent_token.encode() not in snapshot.read_bytes()
+        assert admin_digest.encode() not in snapshot.read_bytes()
+
+
 def test_scrub_snapshot_strict_preset(tmp_path: Path) -> None:
     snapshot = _build_snapshot(tmp_path)
 

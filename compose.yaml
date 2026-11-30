@@ -3,10 +3,13 @@ services:
     build: .
     environment:
       HTTP_HOST: "0.0.0.0"
+      HTTP_BEARER_TOKEN: "${HTTP_BEARER_TOKEN:?Set a nonempty HTTP_BEARER_TOKEN before starting Agent Mail}"
+      HTTP_RBAC_DEFAULT_ROLE: "writer"
+      HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED: "false"
       STORAGE_ROOT: "/data/mailbox"
       LOG_RICH_ENABLED: "true"
     ports:
-      - "8765:8765"
+      - "127.0.0.1:8765:8765"
     volumes:
       - agent_mail_data:/data
       # Optional: mount a local .env file (read-only) for config

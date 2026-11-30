@@ -31,7 +31,7 @@ from fastmcp.exceptions import ToolError
 from sqlmodel import select
 
 from mcp_agent_mail.app import build_mcp_server
-from mcp_agent_mail.db import get_session
+from mcp_agent_mail.db import ensure_schema, get_session
 from mcp_agent_mail.models import Agent, Project
 
 # ============================================================================
@@ -250,15 +250,13 @@ async def test_send_message_empty_recipients(isolated_env):
 @pytest.mark.asyncio
 async def test_hard_delete_project_rejects_legacy_tokenless_project(isolated_env):
     """Legacy projects with tokenless agents should not bypass hard-delete auth."""
-    server = build_mcp_server()
-    async with Client(server) as client:
-        await client.call_tool("ensure_project", {"human_key": "/legacy/no-token"})
-
+    await ensure_schema()
     async with get_session() as session:
-        project = (
-            await session.execute(select(Project).where(Project.human_key == "/legacy/no-token"))
-        ).scalars().one()
+        project = Project(slug="legacy-no-token", human_key="/legacy/no-token")
+        session.add(project)
+        await session.flush()
         assert project.id is not None
+        project_id = project.id
         session.add(
             Agent(
                 project_id=project.id,
@@ -270,6 +268,7 @@ async def test_hard_delete_project_rejects_legacy_tokenless_project(isolated_env
         )
         await session.commit()
 
+    server = build_mcp_server()
     async with Client(server) as client:
         with pytest.raises(ToolError) as exc_info:
             await client.call_tool(
@@ -277,7 +276,11 @@ async def test_hard_delete_project_rejects_legacy_tokenless_project(isolated_env
                 {"project_key": "/legacy/no-token", "confirmation": "I UNDERSTAND"},
             )
         err = str(exc_info.value).lower()
-        assert "registration token" in err or "authenticated" in err
+        assert "requires project_token" in err
+    async with get_session() as session:
+        surviving_project = await session.get(Project, project_id)
+        assert surviving_project is not None
+        assert surviving_project.admin_token_hash is None
 
 
 @pytest.mark.asyncio
@@ -287,22 +290,24 @@ async def test_hard_delete_project_removes_archive_tree(isolated_env, tmp_path):
         project_result = await client.call_tool("ensure_project", {"human_key": "/deletable/project"})
         project_payload = project_result.data.get("project") or project_result.data
         slug = project_payload["slug"]
-        agent_result = await client.call_tool(
+        project_token = project_payload["project_token"]
+        await client.call_tool(
             "register_agent",
             {"project_key": "/deletable/project", "program": "test", "model": "test"},
         )
-        registration_token = agent_result.data["registration_token"]
 
-        archive_file = tmp_path / "storage" / "projects" / slug / "messages" / "dummy.txt"
-        archive_file.parent.mkdir(parents=True, exist_ok=True)
-        archive_file.write_text("dummy archive content", encoding="utf-8")
+    archive_file = tmp_path / "storage" / "projects" / slug / "messages" / "dummy.txt"
+    archive_file.parent.mkdir(parents=True, exist_ok=True)
+    archive_file.write_text("dummy archive content", encoding="utf-8")
 
+    # A fresh session must authenticate with the dedicated project capability.
+    async with Client(server) as client:
         result = await client.call_tool(
             "hard_delete_project",
             {
                 "project_key": "/deletable/project",
                 "confirmation": "I UNDERSTAND",
-                "registration_token": registration_token,
+                "project_token": project_token,
             },
         )
 

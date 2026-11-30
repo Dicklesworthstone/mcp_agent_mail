@@ -85,7 +85,7 @@ async def _setup_archive_with_commits(settings: _config.Settings) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_archive_guide(isolated_env):
+async def test_archive_guide(isolated_env, mail_operator_headers):
     """Test GET /mail/archive/guide returns guide page."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -94,7 +94,7 @@ async def test_archive_guide(isolated_env):
     await _setup_archive_with_commits(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/archive/guide")
         assert resp.status_code == 200
         assert "text/html" in resp.headers.get("content-type", "")
@@ -106,7 +106,7 @@ async def test_archive_guide(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_archive_activity(isolated_env):
+async def test_archive_activity(isolated_env, mail_operator_headers):
     """Test GET /mail/archive/activity returns recent commits."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -115,14 +115,14 @@ async def test_archive_activity(isolated_env):
     await _setup_archive_with_commits(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/archive/activity")
         assert resp.status_code == 200
         assert "text/html" in resp.headers.get("content-type", "")
 
 
 @pytest.mark.asyncio
-async def test_archive_activity_with_limit(isolated_env):
+async def test_archive_activity_with_limit(isolated_env, mail_operator_headers):
     """Test activity view with limit parameter."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -131,7 +131,7 @@ async def test_archive_activity_with_limit(isolated_env):
     await _setup_archive_with_commits(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/archive/activity", params={"limit": 5})
         assert resp.status_code == 200
 
@@ -142,7 +142,7 @@ async def test_archive_activity_with_limit(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_archive_commit_detail(isolated_env):
+async def test_archive_commit_detail(isolated_env, mail_operator_headers):
     """Test GET /mail/archive/commit/{sha} returns commit detail."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -154,14 +154,14 @@ async def test_archive_commit_detail(isolated_env):
         pytest.skip("No commits in archive")
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get(f"/mail/archive/commit/{data['head_sha']}")
         assert resp.status_code == 200
         assert "text/html" in resp.headers.get("content-type", "")
 
 
 @pytest.mark.asyncio
-async def test_archive_commit_short_sha(isolated_env):
+async def test_archive_commit_short_sha(isolated_env, mail_operator_headers):
     """Test commit detail with short SHA."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -173,7 +173,7 @@ async def test_archive_commit_short_sha(isolated_env):
         pytest.skip("No commits in archive")
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         short_sha = data["head_sha"][:7]
         resp = await client.get(f"/mail/archive/commit/{short_sha}")
         # Should work with short SHA
@@ -181,7 +181,7 @@ async def test_archive_commit_short_sha(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_archive_commit_invalid_sha(isolated_env):
+async def test_archive_commit_invalid_sha(isolated_env, mail_operator_headers):
     """Test commit detail with invalid SHA."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -190,14 +190,14 @@ async def test_archive_commit_invalid_sha(isolated_env):
     await _setup_archive_with_commits(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/archive/commit/invalidsha123")
         # Should return 404 or error page
         assert resp.status_code in (200, 404, 500)
 
 
 @pytest.mark.asyncio
-async def test_archive_commit_nonexistent_sha(isolated_env):
+async def test_archive_commit_nonexistent_sha(isolated_env, mail_operator_headers):
     """Test commit detail with nonexistent but valid-format SHA."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -206,7 +206,7 @@ async def test_archive_commit_nonexistent_sha(isolated_env):
     await _setup_archive_with_commits(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         # Valid format but doesn't exist
         resp = await client.get("/mail/archive/commit/0000000000000000000000000000000000000000")
         assert resp.status_code in (200, 404)
@@ -218,7 +218,7 @@ async def test_archive_commit_nonexistent_sha(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_archive_timeline(isolated_env):
+async def test_archive_timeline(isolated_env, mail_operator_headers):
     """Test GET /mail/archive/timeline returns timeline visualization."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -227,7 +227,7 @@ async def test_archive_timeline(isolated_env):
     await _setup_archive_with_commits(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/archive/timeline")
         assert resp.status_code == 200
         assert "text/html" in resp.headers.get("content-type", "")
@@ -239,7 +239,7 @@ async def test_archive_timeline(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_archive_browser(isolated_env):
+async def test_archive_browser(isolated_env, mail_operator_headers):
     """Test GET /mail/archive/browser returns directory browser."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -248,14 +248,14 @@ async def test_archive_browser(isolated_env):
     await _setup_archive_with_commits(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/archive/browser")
         assert resp.status_code == 200
         assert "text/html" in resp.headers.get("content-type", "")
 
 
 @pytest.mark.asyncio
-async def test_archive_browser_file_content(isolated_env):
+async def test_archive_browser_file_content(isolated_env, mail_operator_headers):
     """Test GET /mail/archive/browser/{project}/file returns file content."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -264,7 +264,7 @@ async def test_archive_browser_file_content(isolated_env):
     await _setup_archive_with_commits(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         # Try to get agents/GreenCastle/profile.json
         resp = await client.get(
             "/mail/archive/browser/archive-test/file",
@@ -275,7 +275,7 @@ async def test_archive_browser_file_content(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_archive_browser_file_nonexistent(isolated_env):
+async def test_archive_browser_file_nonexistent(isolated_env, mail_operator_headers):
     """Test file browser with nonexistent file."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -284,7 +284,7 @@ async def test_archive_browser_file_nonexistent(isolated_env):
     await _setup_archive_with_commits(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get(
             "/mail/archive/browser/archive-test/file",
             params={"path": "nonexistent/file.txt"},
@@ -293,14 +293,14 @@ async def test_archive_browser_file_nonexistent(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_archive_browser_file_missing_project_preserves_detail(isolated_env):
+async def test_archive_browser_file_missing_project_preserves_detail(isolated_env, mail_operator_headers):
     """Missing archive projects should return the specific project-not-found error."""
     settings = _config.get_settings()
     server = build_mcp_server()
     app = build_http_app(settings, server)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get(
             "/mail/archive/browser/ghost-project/file",
             params={"path": "agents/BlueLake/profile.json"},
@@ -311,7 +311,7 @@ async def test_archive_browser_file_missing_project_preserves_detail(isolated_en
 
 
 @pytest.mark.asyncio
-async def test_archive_read_routes_do_not_create_missing_project_archives(isolated_env):
+async def test_archive_read_routes_do_not_create_missing_project_archives(isolated_env, mail_operator_headers):
     """Read-only archive routes must not create projects on disk for nonexistent slugs."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -319,7 +319,7 @@ async def test_archive_read_routes_do_not_create_missing_project_archives(isolat
     missing_project_dir = Path(settings.storage.root) / "projects" / "ghost-project"
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         browser_resp = await client.get("/mail/archive/browser", params={"project": "ghost-project"})
         file_resp = await client.get(
             "/mail/archive/browser/ghost-project/file",
@@ -341,7 +341,7 @@ async def test_archive_read_routes_do_not_create_missing_project_archives(isolat
 
 
 @pytest.mark.asyncio
-async def test_archive_browser_directory_path_traversal_returns_error_page(isolated_env):
+async def test_archive_browser_directory_path_traversal_returns_error_page(isolated_env, mail_operator_headers):
     """Directory browser traversal attempts should render an error page, not raise 500."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -350,7 +350,7 @@ async def test_archive_browser_directory_path_traversal_returns_error_page(isola
     await _setup_archive_with_commits(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get(
             "/mail/archive/browser",
             params={"project": "archive-test", "path": "../../../etc"},
@@ -361,7 +361,7 @@ async def test_archive_browser_directory_path_traversal_returns_error_page(isola
 
 
 @pytest.mark.asyncio
-async def test_archive_browser_path_traversal_prevention(isolated_env):
+async def test_archive_browser_path_traversal_prevention(isolated_env, mail_operator_headers):
     """Test that path traversal attempts are blocked."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -370,7 +370,7 @@ async def test_archive_browser_path_traversal_prevention(isolated_env):
     await _setup_archive_with_commits(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         # Try path traversal
         resp = await client.get(
             "/mail/archive/browser/archive-test/file",
@@ -388,7 +388,7 @@ async def test_archive_browser_path_traversal_prevention(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_archive_network(isolated_env):
+async def test_archive_network(isolated_env, mail_operator_headers):
     """Test GET /mail/archive/network returns agent communication graph."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -397,14 +397,14 @@ async def test_archive_network(isolated_env):
     await _setup_archive_with_commits(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/archive/network")
         assert resp.status_code == 200
         assert "text/html" in resp.headers.get("content-type", "")
 
 
 @pytest.mark.asyncio
-async def test_archive_network_empty(isolated_env):
+async def test_archive_network_empty(isolated_env, mail_operator_headers):
     """Test network graph with no messages."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -413,7 +413,7 @@ async def test_archive_network_empty(isolated_env):
     await ensure_schema()
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/archive/network")
         # Should handle empty state gracefully
         assert resp.status_code == 200
@@ -425,7 +425,7 @@ async def test_archive_network_empty(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_archive_time_travel_page(isolated_env):
+async def test_archive_time_travel_page(isolated_env, mail_operator_headers):
     """Test GET /mail/archive/time-travel returns time travel interface."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -434,14 +434,14 @@ async def test_archive_time_travel_page(isolated_env):
     await _setup_archive_with_commits(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/archive/time-travel")
         assert resp.status_code == 200
         assert "text/html" in resp.headers.get("content-type", "")
 
 
 @pytest.mark.asyncio
-async def test_archive_time_travel_snapshot(isolated_env):
+async def test_archive_time_travel_snapshot(isolated_env, mail_operator_headers):
     """Test GET /mail/archive/time-travel/snapshot returns historical inbox."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -450,7 +450,7 @@ async def test_archive_time_travel_snapshot(isolated_env):
     await _setup_archive_with_commits(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         # Get snapshot at current time
         resp = await client.get(
             "/mail/archive/time-travel/snapshot",
@@ -465,7 +465,7 @@ async def test_archive_time_travel_snapshot(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_archive_time_travel_snapshot_invalid_timestamp(isolated_env):
+async def test_archive_time_travel_snapshot_invalid_timestamp(isolated_env, mail_operator_headers):
     """Test time travel with invalid timestamp."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -474,7 +474,7 @@ async def test_archive_time_travel_snapshot_invalid_timestamp(isolated_env):
     await _setup_archive_with_commits(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get(
             "/mail/archive/time-travel/snapshot",
             params={
@@ -488,7 +488,7 @@ async def test_archive_time_travel_snapshot_invalid_timestamp(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_archive_time_travel_snapshot_past_timestamp(isolated_env):
+async def test_archive_time_travel_snapshot_past_timestamp(isolated_env, mail_operator_headers):
     """Test time travel with timestamp before any commits."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -497,7 +497,7 @@ async def test_archive_time_travel_snapshot_past_timestamp(isolated_env):
     await _setup_archive_with_commits(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         # Very old timestamp
         resp = await client.get(
             "/mail/archive/time-travel/snapshot",
@@ -517,7 +517,7 @@ async def test_archive_time_travel_snapshot_past_timestamp(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_archive_routes_no_projects(isolated_env):
+async def test_archive_routes_no_projects(isolated_env, mail_operator_headers):
     """Test archive routes when no projects exist."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -526,7 +526,7 @@ async def test_archive_routes_no_projects(isolated_env):
     await ensure_schema()
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         # All routes should handle empty state gracefully
         routes = [
             "/mail/archive/guide",
@@ -542,7 +542,7 @@ async def test_archive_routes_no_projects(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_archive_commit_xss_in_sha(isolated_env):
+async def test_archive_commit_xss_in_sha(isolated_env, mail_operator_headers):
     """Test that XSS in SHA parameter is escaped."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -551,7 +551,7 @@ async def test_archive_commit_xss_in_sha(isolated_env):
     await _setup_archive_with_commits(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         xss = "<script>alert('xss')</script>"
         resp = await client.get(f"/mail/archive/commit/{xss}")
         # Should not execute script

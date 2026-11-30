@@ -531,7 +531,7 @@ class TestHTTPLockScope:
     """Regression tests for DB/archive lock ordering in HTTP routes."""
 
     @pytest.mark.asyncio
-    async def test_overseer_send_archives_after_db_session_closes(self, isolated_env, monkeypatch):
+    async def test_overseer_send_archives_after_db_session_closes(self, mail_operator_headers, monkeypatch):
         import mcp_agent_mail.http as http_module
         import mcp_agent_mail.storage as storage_module
         from mcp_agent_mail.db import get_session as real_get_session
@@ -582,7 +582,7 @@ class TestHTTPLockScope:
         app = build_http_app(settings, server)
 
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
             response = await client.post(
                 f"/mail/{project.slug}/overseer/send",
                 json={
@@ -596,7 +596,7 @@ class TestHTTPLockScope:
         assert archive_write_depths == [0]
 
     @pytest.mark.asyncio
-    async def test_delete_messages_archives_after_db_session_closes(self, isolated_env, monkeypatch):
+    async def test_delete_messages_archives_after_db_session_closes(self, mail_operator_headers, monkeypatch):
         import mcp_agent_mail.http as http_module
         from mcp_agent_mail.db import get_session as real_get_session
         from mcp_agent_mail.models import Agent, Message, MessageRecipient, Project
@@ -680,7 +680,7 @@ class TestHTTPLockScope:
         app = build_http_app(settings, server)
 
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
             response = await client.post(
                 "/mail/api/delete-messages",
                 json={"message_ids": [message.id]},
@@ -691,7 +691,7 @@ class TestHTTPLockScope:
         assert archive_depths == [0]
 
     @pytest.mark.asyncio
-    async def test_inbox_delete_archives_after_db_session_closes(self, isolated_env, monkeypatch):
+    async def test_inbox_delete_archives_after_db_session_closes(self, mail_operator_headers, monkeypatch):
         import mcp_agent_mail.http as http_module
         from mcp_agent_mail.db import get_session as real_get_session
         from mcp_agent_mail.models import Agent, Message, MessageRecipient, Project
@@ -775,7 +775,7 @@ class TestHTTPLockScope:
         app = build_http_app(settings, server)
 
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
             response = await client.post(
                 f"/mail/{project.slug}/inbox/{recipient.name}/delete-messages",
                 json={"message_ids": [message.id]},

@@ -8,6 +8,7 @@ import hashlib
 import importlib.metadata as importlib_metadata
 import json
 import os
+import secrets
 import shutil
 import sqlite3
 import subprocess
@@ -50,6 +51,7 @@ from .app import (
     _canonicalize_project_identifier,
     _extract_like_terms,
     _like_escape,
+    _project_admin_token_matches,
     _sanitize_fts_query,
     _sender_display_name,
     build_mcp_server,
@@ -3471,9 +3473,9 @@ def hard_delete_project(
             help="Must be exactly 'I UNDERSTAND' to proceed. This operation is IRREVERSIBLE.",
         ),
     ] = "",
-    registration_token: Annotated[
+    project_token: Annotated[
         Optional[str],
-        typer.Option("--token", "-t", help="Registration token (must match a registered agent in the project)."),
+        typer.Option("--project-token", help="Dedicated project administrator token; agent tokens are not accepted."),
     ] = None,
 ) -> None:
     """Permanently delete a project and ALL associated data (agents, messages, files, database records).
@@ -3492,33 +3494,16 @@ def hard_delete_project(
     settings = get_settings()
 
     async def _execute() -> dict[str, Any]:
-        import hmac as _hmac
-
         await ensure_schema(settings)
         proj = await _get_project_record(project)
         project_id = proj.id
         project_slug = proj.slug
 
-        # Verify caller owns at least one token-bearing agent in this project
-        async with get_session() as session:
-            agents_result = await session.execute(
-                select(Agent).where(
-                    cast(Any, Agent.project_id) == project_id,
-                    cast(Any, Agent.registration_token).isnot(None),
-                )
+        if not _project_admin_token_matches(proj, project_token):
+            raise ValueError(
+                "A valid --project-token is required; agent registration tokens cannot administer a project. "
+                "The server operator can initialize or rotate this credential with 'projects rotate-token'."
             )
-            token_agents = agents_result.scalars().all()
-            if not token_agents:
-                raise ValueError(
-                    "Project has no token-bearing agents, so hard delete cannot be authenticated. "
-                    "Register or create an agent identity first."
-                )
-            if not registration_token or not any(
-                _hmac.compare_digest(registration_token, a.registration_token)
-                for a in token_agents
-                if a.registration_token
-            ):
-                raise ValueError("Invalid registration_token — must match a registered agent in the project")
 
         deleted_counts: dict[str, int] = {}
 
@@ -4261,6 +4246,44 @@ def am_run(
                         _run_async(_release_local_lease_with_lock(lease_path))
     if rc != 0:
         raise typer.Exit(code=rc)
+
+@projects_app.command("rotate-token")
+def projects_rotate_token(
+    project: Annotated[str, typer.Argument(help="Project slug or human key.")],
+) -> None:
+    """Initialize or rotate a project administrator capability using local database access.
+
+    This operator command is deliberately unavailable over MCP/HTTP. It can
+    recover pre-capability projects without allowing a remote caller to claim
+    them. The plaintext token is printed once; only its SHA-256 digest is stored.
+    Rotation invalidates earlier project tokens and their MCP session bindings.
+    """
+    async def _rotate() -> dict[str, str]:
+        proj = await _get_project_record(project)
+        token = secrets.token_urlsafe(32)
+        digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        async with get_session() as session:
+            result = await session.execute(
+                text(
+                    "UPDATE projects SET admin_token_hash = :digest "
+                    "WHERE id = :id AND slug = :slug "
+                    "AND (admin_token_hash = :previous "
+                    "OR (admin_token_hash IS NULL AND :previous IS NULL)) RETURNING id"
+                ),
+                {"digest": digest, "id": proj.id, "slug": proj.slug, "previous": proj.admin_token_hash},
+            )
+            if result.scalar_one_or_none() is None:
+                raise ValueError("Project changed during credential rotation; retry the command.")
+            await session.commit()
+        return {"project_key": proj.human_key, "slug": proj.slug, "project_token": token}
+
+    try:
+        payload = _run_async(_rotate())
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    # Avoid Rich markup and line wrapping in the one-time credential output.
+    typer.echo(json.dumps(payload))
+
 
 @projects_app.command("mark-identity")
 def projects_mark_identity(

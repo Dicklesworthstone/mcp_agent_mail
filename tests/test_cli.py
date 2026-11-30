@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import sqlite3
 import subprocess
@@ -107,6 +108,88 @@ def test_cli_typecheck(monkeypatch):
     result = runner.invoke(app, ["typecheck"])
     assert result.exit_code == 0
     assert captured == [["uvx", "ty", "check"]]
+
+
+def test_projects_rotate_token_initializes_and_revokes_local_admin_capability(isolated_env):
+    """Legacy projects need a local operator; rotation replaces only their admin secret."""
+    async def _seed() -> None:
+        await ensure_schema()
+        async with get_session() as session:
+            session.add(Project(slug="legacy", human_key="/projects/legacy"))
+            session.add(Project(slug="unrelated", human_key="/projects/unrelated"))
+            await session.commit()
+
+    async def _hash_for(slug: str) -> str | None:
+        async with get_session() as session:
+            project = (
+                await session.execute(select(Project).where(cast(ColumnElement[bool], Project.slug == slug)))
+            ).scalars().one()
+            return project.admin_token_hash
+
+    asyncio.run(_seed())
+    runner = CliRunner()
+    initialized = runner.invoke(app, ["projects", "rotate-token", "legacy"])
+    assert initialized.exit_code == 0, initialized.output
+    first = json.loads(initialized.stdout)
+    assert first["project_key"] == "/projects/legacy"
+    assert len(first["project_token"]) >= 40
+    assert asyncio.run(_hash_for("legacy")) == hashlib.sha256(first["project_token"].encode()).hexdigest()
+
+    rotated = runner.invoke(app, ["projects", "rotate-token", "/projects/legacy"])
+    assert rotated.exit_code == 0, rotated.output
+    second = json.loads(rotated.stdout)
+    assert second["project_token"] != first["project_token"]
+    assert asyncio.run(_hash_for("legacy")) == hashlib.sha256(second["project_token"].encode()).hexdigest()
+    assert asyncio.run(_hash_for("unrelated")) is None
+
+
+def test_cli_project_delete_rejects_agent_token_and_accepts_admin_capability(isolated_env):
+    """A project member cannot turn a successful registration into project deletion."""
+    member_token = "ordinary-agent-token"
+
+    async def _seed() -> Path:
+        await ensure_schema()
+        async with get_session() as session:
+            project = Project(slug="private", human_key="/projects/private")
+            session.add(project)
+            await session.flush()
+            assert project.id is not None
+            session.add(Agent(
+                project_id=project.id, name="BlueLake", program="codex", model="test",
+                registration_token=member_token,
+            ))
+            await session.commit()
+        archive = await ensure_archive(get_settings(), "private")
+        marker = archive.root / "message.md"
+        marker.write_text("Private archive survives rejected deletion", encoding="utf-8")
+        return marker
+
+    marker = asyncio.run(_seed())
+    runner = CliRunner()
+    initialized = runner.invoke(app, ["projects", "rotate-token", "private"])
+    assert initialized.exit_code == 0, initialized.output
+    admin_token = json.loads(initialized.stdout)["project_token"]
+    rejected = runner.invoke(app, [
+        "hard-delete-project", "private", "--confirm", "I UNDERSTAND", "--project-token", member_token,
+    ])
+    assert rejected.exit_code != 0
+    assert "agent registration tokens cannot administer" in rejected.output
+    assert marker.read_text(encoding="utf-8") == "Private archive survives rejected deletion"
+
+    async def _counts() -> tuple[int, int]:
+        async with get_session() as session:
+            return (
+                len((await session.execute(select(Project))).scalars().all()),
+                len((await session.execute(select(Agent))).scalars().all()),
+            )
+
+    assert asyncio.run(_counts()) == (1, 1)
+    allowed = runner.invoke(app, [
+        "hard-delete-project", "private", "--confirm", "I UNDERSTAND", "--project-token", admin_token,
+    ])
+    assert allowed.exit_code == 0, allowed.output
+    assert asyncio.run(_counts()) == (0, 0)
+    assert not marker.exists()
 
 
 def test_projects_adopt_apply_moves_archive_state_and_keeps_archive_git_clean(isolated_env, tmp_path):

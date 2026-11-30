@@ -280,7 +280,7 @@ assert.equal(composer.renderedPreview, '<strong>safe</strong>');
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("thread_id", [None, "release", "0042"])
-async def test_full_service_reply_round_trip(isolated_env, thread_id: str | None) -> None:
+async def test_full_service_reply_round_trip(mail_operator_headers, thread_id: str | None) -> None:
     """Prove delivery with the real app, SQLite, and Git archive, not the fetch fixture."""
     from httpx import ASGITransport, AsyncClient
     from sqlalchemy import text
@@ -315,7 +315,9 @@ async def test_full_service_reply_round_trip(isolated_env, thread_id: str | None
         await session.commit()
 
     app = build_http_app(get_settings())
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test", headers=mail_operator_headers,
+    ) as client:
         message = await client.get("/mail/Workspace%20Alpha/message/100")
         assert message.status_code == 200
         link = next(link for link in _Page(message.text).links if "Reply as Human Overseer" in link["text"])

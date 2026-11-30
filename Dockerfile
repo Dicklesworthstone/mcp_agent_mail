@@ -103,6 +103,7 @@ RUN uv sync --frozen --no-dev
 
 # Defaults suitable for container
 ENV HTTP_HOST=0.0.0.0 \
+    HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=false \
     STORAGE_ROOT=/data/mailbox
 
 EXPOSE 8765

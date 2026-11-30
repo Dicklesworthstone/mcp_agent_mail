@@ -21,7 +21,7 @@ import stat
 import subprocess
 import time
 from collections import defaultdict, deque
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -482,7 +482,9 @@ def _instrument_tool(
 
             if log_enabled:
                 try:
-                    clean_kwargs = {k: v for k, v in bound.arguments.items() if k != "ctx"}
+                    clean_kwargs = rich_logger._redact_credentials(
+                        {k: v for k, v in bound.arguments.items() if k != "ctx"}
+                    )
                     log_ctx = rich_logger.ToolCallContext(
                         tool_name=tool_name,
                         args=[],
@@ -497,6 +499,7 @@ def _instrument_tool(
                     log_ctx = None
 
             result = None
+            log_result = None
             error = None
             try:
                 try:
@@ -516,6 +519,12 @@ def _instrument_tool(
                         result = await func(*args, **kwargs)
                     else:
                         raise
+                if log_ctx is not None:
+                    # Redact the structured payload before a TOON encoder turns
+                    # credential fields into opaque text. Keep the client result
+                    # separate so its one-time credentials remain usable.
+                    log_payload, _ = _extract_structured_payload(result)
+                    log_result = rich_logger._redact_credentials(log_payload)
                 if format_value is not None or settings.output_format_default or settings.toon_default_format:
                     result = await _apply_tool_output_format(
                         result,
@@ -721,7 +730,7 @@ def _instrument_tool(
                 if log_ctx is not None:
                     try:
                         log_ctx.end_time = time.perf_counter()
-                        log_ctx.result = result
+                        log_ctx.result = log_result
                         log_ctx.error = error
                         log_ctx.success = error is None
                         if query_stats:
@@ -2439,7 +2448,30 @@ def _normalize_project_human_key(human_key: str) -> str:
     return os.path.normpath(human_key)
 
 
-async def _ensure_project(human_key: str) -> Project:
+def _project_admin_token_matches(project: Project, token: str | None) -> bool:
+    """Validate a dedicated project capability without exposing its digest."""
+    if not token or not project.admin_token_hash:
+        return False
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    return hmac.compare_digest(digest, project.admin_token_hash)
+
+
+async def _project_member_token_matches(project: Project, token: str | None) -> bool:
+    """Check an active agent's membership, never project administration."""
+    if project.id is None or not token:
+        return False
+    async with get_session() as session:
+        result = await session.execute(
+            select(Agent.id).where(
+                Agent.project_id == project.id,
+                Agent.registration_token == token,
+                cast(Any, Agent.retired_at).is_(None),
+            ).limit(1)
+        )
+        return result.first() is not None
+
+
+async def _ensure_project(human_key: str, *, admin_token_hash: str | None = None) -> Project:
     await ensure_schema()
     # Normalize the path (collapse //, .., trailing slashes) WITHOUT following
     # symlinks so that distinct user-visible paths keep distinct project identities.
@@ -2455,7 +2487,7 @@ async def _ensure_project(human_key: str) -> Project:
                 project = result.scalars().first()
                 if project:
                     return project
-                project = Project(slug=slug, human_key=human_key)
+                project = Project(slug=slug, human_key=human_key, admin_token_hash=admin_token_hash)
                 session.add(project)
                 try:
                     await session.commit()
@@ -3363,6 +3395,8 @@ async def _get_or_create_agent(
     model: str,
     task_description: str,
     settings: Settings,
+    *,
+    authorize_existing: Callable[[Agent], Awaitable[None]] | None = None,
 ) -> Agent:
     if project.id is None:
         raise ValueError("Project must have an id before creating agents.")
@@ -3428,7 +3462,6 @@ async def _get_or_create_agent(
                 # Priority 2: existing window identity -> reuse its display_name
                 desired_name = window_identity.display_name
                 explicit_name_used = True  # treat as explicit to avoid collision retries
-                await _touch_window_identity(window_identity, ttl_days)
             else:
                 # Priority 3: new window identity -> generate name and create identity
                 desired_name = await _generate_unique_agent_name(project, settings, None)
@@ -3451,6 +3484,8 @@ async def _get_or_create_agent(
             )
             agent = result.scalars().first()
             if agent:
+                if authorize_existing is not None:
+                    await authorize_existing(agent)
                 agent.program = program
                 agent.model = model
                 agent.task_description = task_description
@@ -3490,6 +3525,8 @@ async def _get_or_create_agent(
                     agent = result.scalars().first()
                     if agent is None:
                         raise
+                    if authorize_existing is not None:
+                        await authorize_existing(agent)
                     agent.program = program
                     agent.model = model
                     agent.task_description = task_description
@@ -3515,8 +3552,8 @@ async def _get_or_create_agent(
             window_identity = await _create_window_identity(
                 project, window_uuid, agent.name, ttl_days,
             )
-        else:
-            await _touch_window_identity(window_identity, ttl_days)
+    if window_identity is not None:
+        await _touch_window_identity(window_identity, ttl_days)
 
     archive = await ensure_archive(settings, project.slug)
     agent_dict = _agent_to_dict(agent)
@@ -5285,8 +5322,9 @@ def build_mcp_server() -> FastMCP:
     session_binding_ttl_seconds: float = max(
         60.0, float(getattr(settings, "session_binding_ttl_seconds", 24 * 3600))
     )
-    session_agent_bindings: dict[str, set[tuple[int, int]]] = {}
+    session_agent_bindings: dict[str, dict[tuple[int, int], str]] = {}
     session_current_agents: dict[str, dict[int, int]] = {}
+    session_project_admin_bindings: dict[str, dict[int, str]] = {}
     session_binding_last_access: dict[str, float] = {}
     transport_outbound_session_ids: weakref.WeakKeyDictionary[Any, str] = weakref.WeakKeyDictionary()
 
@@ -5364,18 +5402,19 @@ def build_mcp_server() -> FastMCP:
             session_binding_last_access.pop(key, None)
             session_agent_bindings.pop(key, None)
             session_current_agents.pop(key, None)
+            session_project_admin_bindings.pop(key, None)
 
     def _touch_session_binding(key: str) -> None:
         now = time.monotonic()
         _prune_expired_session_bindings(now)
         session_binding_last_access[key] = now
 
-    def _session_bindings_for(ctx: Context) -> set[tuple[int, int]]:
+    def _session_bindings_for(ctx: Context) -> dict[tuple[int, int], str]:
         key = _session_binding_key(ctx)
         _touch_session_binding(key)
         bindings = session_agent_bindings.get(key)
         if bindings is None:
-            bindings = set()
+            bindings = {}
             session_agent_bindings[key] = bindings
         return bindings
 
@@ -5390,15 +5429,37 @@ def build_mcp_server() -> FastMCP:
 
     def _bind_session_agent(ctx: Context, project: Project, agent: Agent) -> None:
         project_id, agent_id = _project_agent_key(project, agent)
+        if not agent.registration_token:
+            raise ValueError("An agent must have a registration token before binding an MCP session.")
         bindings = _session_bindings_for(ctx)
         current_agents = _session_current_agents_for(ctx)
-        bindings.add((project_id, agent_id))
+        bindings[(project_id, agent_id)] = hashlib.sha256(agent.registration_token.encode("utf-8")).hexdigest()
         current_agents[project_id] = agent_id
 
     def _session_is_bound_to_agent(ctx: Context, project: Project, agent: Agent) -> bool:
-        if project.id is None or agent.id is None:
+        if project.id is None or agent.id is None or not agent.registration_token:
             return False
-        return (project.id, agent.id) in _session_bindings_for(ctx)
+        bound_digest = _session_bindings_for(ctx).get((project.id, agent.id))
+        if not bound_digest:
+            return False
+        return hmac.compare_digest(
+            bound_digest, hashlib.sha256(agent.registration_token.encode("utf-8")).hexdigest()
+        )
+
+    def _bind_session_project_admin(ctx: Context, project: Project) -> None:
+        if project.id is None or not project.admin_token_hash:
+            raise ValueError("Project must have an administrator capability before binding an MCP session.")
+        key = _session_binding_key(ctx)
+        _touch_session_binding(key)
+        session_project_admin_bindings.setdefault(key, {})[project.id] = project.admin_token_hash
+
+    def _session_is_project_admin(ctx: Context, project: Project) -> bool:
+        if project.id is None or not project.admin_token_hash:
+            return False
+        key = _session_binding_key(ctx)
+        _touch_session_binding(key)
+        digest = session_project_admin_bindings.get(key, {}).get(project.id)
+        return bool(digest is not None and hmac.compare_digest(digest, project.admin_token_hash))
 
     async def _resolve_session_agent_for_project(
         ctx: Context,
@@ -5409,7 +5470,9 @@ def build_mcp_server() -> FastMCP:
         current_agent_id = _session_current_agents_for(ctx).get(project.id)
         if current_agent_id is not None:
             with suppress(NoResultFound):
-                return await _get_agent_by_id(project, current_agent_id)
+                agent = await _get_agent_by_id(project, current_agent_id)
+                if agent.retired_at is None and _session_is_bound_to_agent(ctx, project, agent):
+                    return agent
 
         bound_agent_ids = [
             agent_id
@@ -5417,7 +5480,10 @@ def build_mcp_server() -> FastMCP:
             if bound_project_id == project.id
         ]
         if len(bound_agent_ids) == 1:
-            return await _get_agent_by_id(project, bound_agent_ids[0])
+            with suppress(NoResultFound):
+                agent = await _get_agent_by_id(project, bound_agent_ids[0])
+                if agent.retired_at is None and _session_is_bound_to_agent(ctx, project, agent):
+                    return agent
         return None
 
     async def _authenticate_agent(
@@ -5465,17 +5531,6 @@ def build_mcp_server() -> FastMCP:
                 data={"agent_name": agent.name, "project_key": project.human_key, "action": action},
             )
         if not provided_token:
-            # Fallback: auto-rebind via window identity when session reconnects.
-            # If MCP_AGENT_MAIL_WINDOW_ID is set and maps to this agent in this
-            # project, treat it as proof of identity and bind the session.
-            _wi_settings = get_settings()
-            _wi_uuid = getattr(_wi_settings, "window_identity_uuid", "") or ""
-            if _wi_uuid and _validate_window_uuid(_wi_uuid):
-                _wi = await _get_window_identity(project, _wi_uuid)
-                if _wi and _wi.display_name == agent.name:
-                    _bind_session_agent(ctx, project, agent)
-                    await _touch_agent_activity(agent)
-                    return agent
             raise ToolExecutionError(
                 "AUTHENTICATION_REQUIRED",
                 (
@@ -5531,58 +5586,141 @@ def build_mcp_server() -> FastMCP:
             data={"project_key": project.human_key, "token_param": token_param},
         )
 
+    def _request_is_operator(ctx: Context) -> bool:
+        try:
+            request_context = ctx.request_context
+            request = request_context.request if request_context is not None else None
+        except (AttributeError, RuntimeError, ValueError):
+            return False
+        return request is not None and getattr(request.state, "agent_mail_operator", False) is True
+
     async def _authenticate_project_admin(
         ctx: Context,
         project: Project,
         provided_token: Optional[str],
         *,
         action: str,
-    ) -> Agent:
-        agent = await _resolve_session_agent_for_project(ctx, project)
-        if agent is not None:
-            return agent
-
-        if project.id is None:
-            raise ValueError("Project must have an id before authenticating project-scoped actions.")
-
-        async with get_session() as session:
-            agents_result = await session.execute(
-                select(Agent).where(
-                    cast(Any, Agent.project_id) == project.id,
-                    cast(Any, Agent.registration_token).isnot(None),
-                )
-            )
-            token_agents = agents_result.scalars().all()
-
-        if not token_agents:
-            raise ToolExecutionError(
-                "AUTHENTICATION_REQUIRED",
-                (
-                    f"{action} requires a project registration token, but project '{project.human_key}' has no "
-                    "token-bearing agents. Register or create an agent identity first."
-                ),
-                recoverable=True,
-                data={"project_key": project.human_key, "action": action},
-            )
-        if not provided_token:
-            raise ToolExecutionError(
-                "AUTHENTICATION_REQUIRED",
-                f"{action} requires registration_token matching a registered agent in project '{project.human_key}'.",
-                recoverable=True,
-                data={"project_key": project.human_key, "token_param": "registration_token"},
-            )
-
-        for token_agent in token_agents:
-            if token_agent.registration_token and hmac.compare_digest(provided_token, token_agent.registration_token):
-                _bind_session_agent(ctx, project, token_agent)
-                return token_agent
-
+    ) -> None:
+        if provided_token is not None:
+            if _project_admin_token_matches(project, provided_token):
+                _bind_session_project_admin(ctx, project)
+                return
+        elif _session_is_project_admin(ctx, project) or _request_is_operator(ctx):
+            return
         raise ToolExecutionError(
             "AUTHENTICATION_REQUIRED",
-            f"Invalid registration_token for project '{project.human_key}'.",
+            f"{action} requires project_token for project '{project.human_key}'. "
+            "Agent registration tokens and agent sessions do not grant project administration. "
+            "For an existing project without a project token, an operator must run "
+            "'mcp-agent-mail projects rotate-token' locally.",
             recoverable=True,
-            data={"project_key": project.human_key, "token_param": "registration_token"},
+            data={"project_key": project.human_key, "token_param": "project_token"},
         )
+
+    async def _authenticate_project_member(
+        ctx: Context,
+        project: Project,
+        *,
+        project_token: str | None = None,
+        registration_token: str | None = None,
+        action: str,
+    ) -> None:
+        """Authorize an invitation without promoting an agent to administrator."""
+        if project_token is not None:
+            await _authenticate_project_admin(ctx, project, project_token, action=action)
+            return
+        if _session_is_project_admin(ctx, project) or _request_is_operator(ctx):
+            return
+        if registration_token is not None:
+            if await _project_member_token_matches(project, registration_token):
+                return
+        elif await _resolve_session_agent_for_project(ctx, project) is not None:
+            return
+        raise ToolExecutionError(
+            "AUTHENTICATION_REQUIRED",
+            f"{action} requires existing membership in project '{project.human_key}'. "
+            "Provide project_token or an existing member's registration_token, or authenticate in this session first.",
+            recoverable=True,
+            data={"project_key": project.human_key, "action": action},
+        )
+
+    async def _ensure_project_for_session(ctx: Context, human_key: str) -> tuple[Project, str | None]:
+        # The digest participates in the INSERT itself, so neither concurrent
+        # callers nor callers opening legacy empty projects can claim ownership.
+        token = secrets.token_urlsafe(32)
+        project = await _ensure_project(human_key, admin_token_hash=hashlib.sha256(token.encode("utf-8")).hexdigest())
+        if _project_admin_token_matches(project, token):
+            _bind_session_project_admin(ctx, project)
+            return project, token
+        return project, None
+
+    async def _register_authenticated_agent(
+        ctx: Context,
+        project: Project,
+        name: str | None,
+        program: str,
+        model: str,
+        task_description: str,
+        settings: Settings,
+        *,
+        project_token: str | None = None,
+        registration_token: str | None = None,
+        action: str,
+    ) -> Agent:
+        await _authenticate_project_member(
+            ctx, project, project_token=project_token, registration_token=registration_token, action=action
+        )
+
+        async def authorize_existing(agent: Agent) -> None:
+            # Resolve the real identity inside the upsert, including window
+            # aliases, normalized names, and concurrent INSERT winners. A
+            # project invitation does not disclose another agent's credential.
+            if _session_is_bound_to_agent(ctx, project, agent):
+                return
+            if agent.registration_token and registration_token and hmac.compare_digest(
+                registration_token, agent.registration_token
+            ):
+                _bind_session_agent(ctx, project, agent)
+                return
+            raise ToolExecutionError(
+                "AUTHENTICATION_REQUIRED",
+                f"{action} requires registration_token for existing agent '{agent.name}'.",
+                recoverable=True,
+                data={"project_key": project.human_key, "agent_name": agent.name, "token_param": "registration_token"},
+            )
+
+        return await _get_or_create_agent(
+            project, name, program, model, task_description, settings, authorize_existing=authorize_existing
+        )
+
+    async def _require_new_agent(agent: Agent) -> None:
+        raise ToolExecutionError(
+            "AUTHENTICATION_REQUIRED",
+            f"Automatic registration cannot update existing agent '{agent.name}'. Authenticate that identity first.",
+            recoverable=True,
+        )
+
+    async def _can_access_project(ctx: Context, project: Project) -> bool:
+        if _session_is_project_admin(ctx, project) or await _resolve_session_agent_for_project(ctx, project) is not None:
+            return True
+        try:
+            request_context = ctx.request_context
+            request = request_context.request if request_context is not None else None
+        except (AttributeError, RuntimeError, ValueError):
+            request = None
+        if request is None:
+            return False
+        if getattr(request.state, "agent_mail_operator", False):
+            return True
+        return _project_admin_token_matches(project, request.headers.get("x-agent-mail-project-token")) or (
+            await _project_member_token_matches(project, request.headers.get("x-agent-mail-agent-token"))
+        )
+
+    async def _require_project_access(ctx: Context, project: Project, *, action: str) -> None:
+        if not await _can_access_project(ctx, project):
+            raise ToolExecutionError(
+                "AUTHENTICATION_REQUIRED", f"{action} requires authenticated project membership.", recoverable=True,
+            )
 
     async def _authenticate_product_agents(
         ctx: Context,
@@ -6078,6 +6216,8 @@ def build_mcp_server() -> FastMCP:
         human_key: str,
         identity_mode: Optional[str] = None,
         format: Optional[str] = None,
+        project_token: Optional[str] = None,
+        registration_token: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         Idempotently create or ensure a project exists for the given human key.
@@ -6124,6 +6264,10 @@ def build_mcp_server() -> FastMCP:
         -------
         dict
             Minimal project descriptor: { id, slug, human_key, created_at }.
+            A newly created project also returns project_token exactly once.
+            Store it securely: joining from a new session and project-wide
+            administration require this capability. Agent tokens do not grant
+            project administration. Existing projects never return their token.
 
         Examples
         --------
@@ -6158,9 +6302,17 @@ def build_mcp_server() -> FastMCP:
             )
 
         await _ctx_info_safe(ctx, f"Ensuring project for key '{human_key}'.")
-        project = await _ensure_project(human_key)
+        project, minted_project_token = await _ensure_project_for_session(ctx, human_key)
+        if project_token is not None or registration_token is not None:
+            await _authenticate_project_member(
+                ctx, project, project_token=project_token, registration_token=registration_token, action="ensure_project"
+            )
+        else:
+            await _require_project_access(ctx, project, action="ensure_project")
         await ensure_archive(settings, project.slug)
         payload = _project_to_dict(project)
+        if minted_project_token is not None:
+            payload["project_token"] = minted_project_token
         # Worktree identity metadata is opt-in to keep default calls lightweight and stable.
         if settings.worktrees_enabled:
             identity_payload = _resolve_project_identity(human_key, identity_mode=identity_mode)
@@ -6191,6 +6343,7 @@ def build_mcp_server() -> FastMCP:
         attachments_policy: str = "auto",
         registration_token: Optional[str] = None,
         format: Optional[str] = None,
+        project_token: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         Create or update an agent identity within a project and persist its profile to Git.
@@ -6206,6 +6359,10 @@ def build_mcp_server() -> FastMCP:
         - Reusing the same `name` updates the profile (program/model/task) and
           refreshes `last_active_ts`.
         - A `profile.json` file is written under `agents/<Name>/` in the project archive.
+        - Creating a new identity requires project_token, an existing member's
+          registration_token, or a previously authenticated project session.
+          Updating an existing identity additionally requires that identity's
+          own registration token or authenticated session.
 
         Agent Identity
         ---------------
@@ -6280,18 +6437,10 @@ def build_mcp_server() -> FastMCP:
         ap = (attachments_policy or "auto").lower()
         if ap not in {"auto", "inline", "file"}:
             ap = "auto"
-        if name:
-            existing_agent = await _find_agent_optional(project, name)
-            if existing_agent is not None:
-                await _authenticate_agent(
-                    ctx,
-                    project,
-                    existing_agent.name,
-                    registration_token,
-                    token_param="registration_token",
-                    action="register_agent for an existing identity",
-                )
-        agent = await _get_or_create_agent(project, name, program, model, task_description, settings)
+        agent = await _register_authenticated_agent(
+            ctx, project, name, program, model, task_description, settings,
+            project_token=project_token, registration_token=registration_token, action="register_agent",
+        )
         # Persist attachment policy if changed
         if getattr(agent, "attachments_policy", None) != ap:
             async with get_session() as session:
@@ -6502,7 +6651,7 @@ def build_mcp_server() -> FastMCP:
     async def archive_project(
         ctx: Context,
         project_key: str,
-        registration_token: Optional[str] = None,
+        project_token: Optional[str] = None,
     ) -> dict[str, Any]:
         """Archive a project (soft-delete). Hides from active lists, preserves all messages."""
         project = await _get_project_by_identifier(project_key)
@@ -6512,7 +6661,7 @@ def build_mcp_server() -> FastMCP:
         await _authenticate_project_admin(
             ctx,
             project,
-            registration_token,
+            project_token,
             action="archive_project",
         )
 
@@ -6538,7 +6687,7 @@ def build_mcp_server() -> FastMCP:
     async def unarchive_project(
         ctx: Context,
         project_key: str,
-        registration_token: Optional[str] = None,
+        project_token: Optional[str] = None,
     ) -> dict[str, Any]:
         """Restore an archived project back to active status."""
         project = await _get_project_by_identifier(project_key)
@@ -6548,7 +6697,7 @@ def build_mcp_server() -> FastMCP:
         await _authenticate_project_admin(
             ctx,
             project,
-            registration_token,
+            project_token,
             action="unarchive_project",
         )
 
@@ -6748,7 +6897,7 @@ def build_mcp_server() -> FastMCP:
         ctx: Context,
         project_key: str,
         confirmation: str,
-        registration_token: Optional[str] = None,
+        project_token: Optional[str] = None,
     ) -> dict[str, Any]:
         """Permanently delete a project and all associated data. Requires confirmation='I UNDERSTAND'."""
         if confirmation != "I UNDERSTAND":
@@ -6769,7 +6918,7 @@ def build_mcp_server() -> FastMCP:
         await _authenticate_project_admin(
             ctx,
             project,
-            registration_token,
+            project_token,
             action="hard_delete_project",
         )
 
@@ -7007,6 +7156,8 @@ def build_mcp_server() -> FastMCP:
         attachments_policy: str = "auto",
         format: Optional[str] = None,
         return_registration_token: bool = True,
+        project_token: Optional[str] = None,
+        registration_token: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         Create a new, unique agent identity and persist its profile to Git.
@@ -7077,6 +7228,10 @@ def build_mcp_server() -> FastMCP:
         """
         _validate_program_model(program, model)
         project = await _get_project_by_identifier(project_key)
+        await _authenticate_project_member(
+            ctx, project, project_token=project_token, registration_token=registration_token,
+            action="create_agent_identity",
+        )
         unique_name = await _generate_unique_agent_name(project, settings, name_hint)
         ap = (attachments_policy or "auto").lower()
         if ap not in {"auto", "inline", "file"}:
@@ -7130,6 +7285,8 @@ def build_mcp_server() -> FastMCP:
         ctx: Context,
         project_key: str,
         format: Optional[str] = None,
+        project_token: Optional[str] = None,
+        registration_token: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         List active window identities for a project.
@@ -7148,6 +7305,10 @@ def build_mcp_server() -> FastMCP:
             { identities: [{ id, window_uuid, display_name, created_ts, last_active_ts, expires_ts }] }
         """
         project = await _get_project_by_identifier(project_key)
+        await _authenticate_project_member(
+            ctx, project, project_token=project_token, registration_token=registration_token,
+            action="list_window_identities",
+        )
         await ensure_schema()
         now = _naive_utc()
         async with get_session() as session:
@@ -7184,6 +7345,7 @@ def build_mcp_server() -> FastMCP:
         window_uuid: str,
         new_display_name: str,
         format: Optional[str] = None,
+        project_token: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         Update the display name of a window identity.
@@ -7216,6 +7378,7 @@ def build_mcp_server() -> FastMCP:
                 recoverable=True,
             )
         project = await _get_project_by_identifier(project_key)
+        await _authenticate_project_admin(ctx, project, project_token, action="rename_window")
         await ensure_schema()
         now = _naive_utc()
         async with get_session() as session:
@@ -7260,6 +7423,7 @@ def build_mcp_server() -> FastMCP:
         project_key: str,
         window_uuid: str,
         format: Optional[str] = None,
+        project_token: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         Mark a window identity as expired.
@@ -7283,6 +7447,7 @@ def build_mcp_server() -> FastMCP:
                 recoverable=True,
             )
         project = await _get_project_by_identifier(project_key)
+        await _authenticate_project_admin(ctx, project, project_token, action="expire_window")
         await ensure_schema()
         now = _naive_utc()
         async with get_session() as session:
@@ -8204,6 +8369,7 @@ def build_mcp_server() -> FastMCP:
                                 sender.model,
                                 sender.task_description,
                                 settings,
+                                authorize_existing=_require_new_agent,
                             )
                             newly_registered.add(missing)
                         except Exception:
@@ -9116,6 +9282,9 @@ def build_mcp_server() -> FastMCP:
                 isinstance(exc, ToolExecutionError) and exc.error_type == "NOT_FOUND"
             )
             if is_not_found and register_if_missing and validate_agent_name_format(target_name):
+                await _authenticate_project_member(
+                    ctx, target_project, action="request_contact target registration",
+                )
                 # Create the missing target identity using provided metadata (best effort)
                 b = await _get_or_create_agent(
                     target_project,
@@ -9124,6 +9293,7 @@ def build_mcp_server() -> FastMCP:
                     model or "unknown",
                     task_description or "",
                     settings,
+                    authorize_existing=_require_new_agent,
                 )
             else:
                 raise
@@ -9946,6 +10116,7 @@ def build_mcp_server() -> FastMCP:
         file_reservation_ttl_seconds: int = 3600,
         inbox_limit: int = 10,
         format: Optional[str] = None,
+        project_token: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         Macro helper that boots a project session: ensure project, register agent,
@@ -9953,19 +10124,11 @@ def build_mcp_server() -> FastMCP:
         """
         _validate_program_model(program, model)
         settings = get_settings()
-        project = await _ensure_project(human_key)
-        if agent_name:
-            existing_agent = await _find_agent_optional(project, agent_name)
-            if existing_agent is not None:
-                await _authenticate_agent(
-                    ctx,
-                    project,
-                    existing_agent.name,
-                    registration_token,
-                    token_param="registration_token",
-                    action="macro_start_session for an existing identity",
-                )
-        agent = await _get_or_create_agent(project, agent_name, program, model, task_description, settings)
+        project, minted_project_token = await _ensure_project_for_session(ctx, human_key)
+        agent = await _register_authenticated_agent(
+            ctx, project, agent_name, program, model, task_description, settings,
+            project_token=project_token, registration_token=registration_token, action="macro_start_session",
+        )
         agent, token = await _ensure_agent_registration_token(agent)
         _bind_session_agent(ctx, project, agent)
 
@@ -9998,8 +10161,11 @@ def build_mcp_server() -> FastMCP:
             f"macro_start_session prepared agent '{agent.name}' on project '{project.human_key}' "
             f"(file_reservations={len(file_reservations_result['granted']) if file_reservations_result else 0})."
         )
+        project_payload = _project_to_dict(project)
+        if minted_project_token is not None:
+            project_payload["project_token"] = minted_project_token
         return {
-            "project": _project_to_dict(project),
+            "project": project_payload,
             "agent": _agent_to_dict(agent),
             "registration_token": token,
             "file_reservations": file_reservations_result or {"granted": [], "conflicts": []},
@@ -10030,6 +10196,7 @@ def build_mcp_server() -> FastMCP:
         llm_mode: bool = True,
         llm_model: Optional[str] = None,
         format: Optional[str] = None,
+        project_token: Optional[str] = None,
     ) -> dict[str, Any]:
         """
         Macro helper that aligns an agent with an existing thread by ensuring registration,
@@ -10039,18 +10206,10 @@ def build_mcp_server() -> FastMCP:
         project = await _get_project_by_identifier(project_key)
         if register_if_missing:
             _validate_program_model(program, model)
-            if agent_name:
-                existing_agent = await _find_agent_optional(project, agent_name)
-                if existing_agent is not None:
-                    await _authenticate_agent(
-                        ctx,
-                        project,
-                        existing_agent.name,
-                        registration_token,
-                        token_param="registration_token",
-                        action="macro_prepare_thread for an existing identity",
-                    )
-            agent = await _get_or_create_agent(project, agent_name, program, model, task_description, settings)
+            agent = await _register_authenticated_agent(
+                ctx, project, agent_name, program, model, task_description, settings,
+                project_token=project_token, registration_token=registration_token, action="macro_prepare_thread",
+            )
         else:
             if not agent_name:
                 raise ValueError("agent_name is required when register_if_missing is False.")
@@ -10316,6 +10475,7 @@ def build_mcp_server() -> FastMCP:
                         model or "unknown",
                         task_description or "",
                         settings,
+                        authorize_existing=_require_new_agent,
                     )
                 else:
                     raise
@@ -12484,6 +12644,7 @@ def build_mcp_server() -> FastMCP:
             product_key: str,
             project_key: str,
             format: Optional[str] = None,
+            project_token: Optional[str] = None,
         ) -> dict[str, Any]:
             """
             Link a project into a product (idempotent).
@@ -12497,6 +12658,7 @@ def build_mcp_server() -> FastMCP:
                 project = await _get_project_by_identifier(project_key)
                 if project.id is None:
                     raise ToolExecutionError("NOT_FOUND", f"Project '{project_key}' not found.", recoverable=True)
+                await _authenticate_project_admin(ctx, project, project_token, action="products_link")
                 # Link if missing
                 existing = await session.execute(
                     select(ProductProjectLink).where(
@@ -12521,62 +12683,42 @@ def build_mcp_server() -> FastMCP:
             product_key: str,
             project_key: str,
             format: Optional[str] = None,
+            project_token: Optional[str] = None,
         ) -> dict[str, Any]:
             raise ToolExecutionError("FEATURE_DISABLED", "Product Bus is disabled. Enable WORKTREES_ENABLED to use this tool.")
 
     if settings.worktrees_enabled:
         @mcp.resource("resource://product/{key}{?format}", mime_type="application/json")
-        def product_resource(key: str, format: Optional[str] = None) -> dict[str, Any]:
+        async def product_resource(ctx: Context, key: str, format: Optional[str] = None) -> dict[str, Any]:
             """
             Inspect product and list linked projects.
             """
             key, query_params = _split_slug_and_query(key)
             format_value = format or query_params.get("format")
-            # Safe runner that works even if an event loop is already running
-            def _run_coro_sync(coro):
-                try:
-                    asyncio.get_running_loop()
-                    # Run in a separate thread to avoid nested loop issues
-                except RuntimeError:
-                    return asyncio.run(coro)
-                import threading
-                import queue
-                q: "queue.Queue[tuple[bool, Any]]" = queue.Queue()
-                def _runner():
-                    try:
-                        q.put((True, asyncio.run(coro)))
-                    except Exception as e:
-                        q.put((False, e))
-                t = threading.Thread(target=_runner, daemon=True)
-                t.start()
-                ok, val = q.get()
-                if ok:
-                    return val
-                raise val
-            async def _load() -> dict[str, Any]:
-                await ensure_schema()
-                async with get_session() as session:
-                    prod = await _get_product_by_key(session, key.strip())
-                    if prod is None:
-                        raise ToolExecutionError("NOT_FOUND", f"Product '{key}' not found.", recoverable=True)
-                    proj_rows = await session.execute(
-                        select(Project).join(ProductProjectLink, cast(Any, ProductProjectLink.project_id) == Project.id).where(
-                            cast(Any, ProductProjectLink.product_id) == cast(Any, prod.id)
-                        )
+            await ensure_schema()
+            async with get_session() as session:
+                prod = await _get_product_by_key(session, key.strip())
+                if prod is None:
+                    raise ToolExecutionError("NOT_FOUND", f"Product '{key}' not found.", recoverable=True)
+                proj_rows = await session.execute(
+                    select(Project).join(ProductProjectLink, cast(Any, ProductProjectLink.project_id) == Project.id).where(
+                        cast(Any, ProductProjectLink.product_id) == cast(Any, prod.id)
                     )
-                    projects = [
-                        {"id": p.id, "slug": p.slug, "human_key": p.human_key, "created_at": _iso(p.created_at)}
-                        for p in proj_rows.scalars().all()
-                    ]
-                    return {
-                        "id": prod.id,
-                        "product_uid": prod.product_uid,
-                        "name": prod.name,
-                        "created_at": _iso(prod.created_at),
-                        "projects": projects,
-                    }
-            # Run async in a synchronous resource
-            payload = _run_coro_sync(_load())
+                )
+                projects = [
+                    _project_to_dict(project)
+                    for project in proj_rows.scalars().all()
+                    if await _can_access_project(ctx, project)
+                ]
+            if not projects:
+                raise ToolExecutionError("AUTHENTICATION_REQUIRED", "Product metadata requires membership in a linked project.")
+            payload = {
+                "id": prod.id,
+                "product_uid": prod.product_uid,
+                "name": prod.name,
+                "created_at": _iso(prod.created_at),
+                "projects": projects,
+            }
             return _apply_resource_output_format(
                 payload,
                 settings=settings,
@@ -12963,13 +13105,15 @@ def build_mcp_server() -> FastMCP:
             )
 
         @mcp.resource("resource://identity/{project}{?format}", mime_type="application/json")
-        def identity_resource(project: str, format: Optional[str] = None) -> dict[str, Any]:
+        async def identity_resource(ctx: Context, project: str, format: Optional[str] = None) -> dict[str, Any]:
             """
             Inspect identity resolution for a given project path. Returns the slug actually used,
             the identity mode in effect, canonical path for the selected mode, and git repo facts.
             """
             raw_path, query_params = _split_slug_and_query(project)
             format_value = format or query_params.get("format")
+            project_record = await _get_project_by_identifier(raw_path)
+            await _require_project_access(ctx, project_record, action="identity resource")
             return _render_identity_resource_payload(
                 raw_path,
                 format_value=format_value,
@@ -13504,7 +13648,7 @@ def build_mcp_server() -> FastMCP:
             format_value=format_value,
         )
 
-    async def _read_projects_resource(format: Optional[str] = None) -> list[dict[str, Any]]:
+    async def _read_projects_resource(ctx: Context, format: Optional[str] = None) -> list[dict[str, Any]]:
         """
         List all projects known to the server in creation order.
 
@@ -13535,7 +13679,7 @@ def build_mcp_server() -> FastMCP:
             def _is_ignored(name: str) -> bool:
                 return any(_fnmatch.fnmatch(name, pat) for pat in ignore_patterns)
             filtered = [p for p in projects if not (_is_ignored(p.slug) or _is_ignored(p.human_key))]
-            payload = [_project_to_dict(project) for project in filtered]
+            payload = [_project_to_dict(project) for project in filtered if await _can_access_project(ctx, project)]
             return _apply_resource_output_format(
                 payload,
                 settings=settings,
@@ -13544,15 +13688,15 @@ def build_mcp_server() -> FastMCP:
             )
 
     @mcp.resource("resource://tooling/projects", mime_type="application/json")
-    async def projects_resource_exact() -> list[dict[str, Any]]:
-        return await _read_projects_resource()
+    async def projects_resource_exact(ctx: Context) -> list[dict[str, Any]]:
+        return await _read_projects_resource(ctx)
 
     @mcp.resource("resource://tooling/projects{?format}", mime_type="application/json")
-    async def projects_resource(format: Optional[str] = None) -> list[dict[str, Any]]:
-        return await _read_projects_resource(format)
+    async def projects_resource(ctx: Context, format: Optional[str] = None) -> list[dict[str, Any]]:
+        return await _read_projects_resource(ctx, format)
 
     @mcp.resource("resource://project/{slug}{?format}", mime_type="application/json")
-    async def project_detail(slug: str, format: Optional[str] = None) -> dict[str, Any]:
+    async def project_detail(ctx: Context, slug: str, format: Optional[str] = None) -> dict[str, Any]:
         """
         Fetch a project and its agents by project slug or human key.
 
@@ -13580,6 +13724,7 @@ def build_mcp_server() -> FastMCP:
         slug_value, query_params = _split_slug_and_query(slug)
         format_value = format or query_params.get("format")
         project = await _get_project_by_identifier(slug_value)
+        await _require_project_access(ctx, project, action="project detail")
         await ensure_schema()
         async with get_session() as session:
             result = await session.execute(select(Agent).where(cast(Any, Agent.project_id == project.id)))
@@ -13596,7 +13741,7 @@ def build_mcp_server() -> FastMCP:
         )
 
     @mcp.resource("resource://agents/{project_key}{?format}", mime_type="application/json")
-    async def agents_directory(project_key: str, format: Optional[str] = None) -> dict[str, Any]:
+    async def agents_directory(ctx: Context, project_key: str, format: Optional[str] = None) -> dict[str, Any]:
         """
         List all registered agents in a project for easy agent discovery.
 
@@ -13651,6 +13796,7 @@ def build_mcp_server() -> FastMCP:
         key_value, query_params = _split_slug_and_query(project_key)
         format_value = format or query_params.get("format")
         project = await _get_project_by_identifier(key_value)
+        await _require_project_access(ctx, project, action="agent directory")
         await ensure_schema()
 
         async with get_session() as session:
@@ -13703,6 +13849,7 @@ def build_mcp_server() -> FastMCP:
 
     @mcp.resource("resource://file_reservations/{slug}{?active_only,format}", mime_type="application/json")
     async def file_reservations_resource(
+        ctx: Context,
         slug: str,
         active_only: bool = True,
         format: Optional[str] = None,
@@ -13744,6 +13891,7 @@ def build_mcp_server() -> FastMCP:
             active_only = _coerce_flag_to_bool(query_params["active_only"], default=active_only)
 
         project = await _get_project_by_identifier(slug_value)
+        await _require_project_access(ctx, project, action="file reservations resource")
         await ensure_schema()
         if project.id is None:
             raise ValueError("Project must have an id before listing file_reservations.")

@@ -82,7 +82,7 @@ async def _seed_messages(*messages: dict[str, Any]) -> None:
 
 
 @pytest.fixture
-async def mail_client(isolated_env) -> AsyncIterator[AsyncClient]:
+async def mail_client(mail_operator_headers) -> AsyncIterator[AsyncClient]:
     await ensure_schema()
     async with get_session() as session:
         await session.execute(
@@ -111,7 +111,9 @@ async def mail_client(isolated_env) -> AsyncIterator[AsyncClient]:
         )
         await session.commit()
     app = build_http_app(get_settings())
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test", headers=mail_operator_headers,
+    ) as client:
         yield client
 
 

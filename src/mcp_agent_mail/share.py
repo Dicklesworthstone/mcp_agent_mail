@@ -889,6 +889,8 @@ def scrub_snapshot(
 
         # Agent names are already meaningless pseudonyms in our system.
         # Do not rewrite or scrub agent names.
+        if scrub_secrets:
+            conn.execute("PRAGMA secure_delete=ON")
         agents_total = conn.execute("SELECT COUNT(*) FROM agents").fetchone()[0]
         agents_pseudonymized = 0
 
@@ -920,6 +922,16 @@ def scrub_snapshot(
 
         secrets_replaced = 0
         attachments_sanitized = 0
+
+        if scrub_secrets:
+            # Public snapshots must not carry reusable identity credentials or
+            # administrator verifiers. Lossless operator backups use the
+            # archive preset, which deliberately retains runtime state.
+            for table, column in (("agents", "registration_token"), ("projects", "admin_token_hash")):
+                columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+                if column in columns:
+                    cleared = conn.execute(f"UPDATE {table} SET {column} = NULL WHERE {column} IS NOT NULL")
+                    secrets_replaced += max(0, cleared.rowcount)
 
         message_rows = conn.execute("SELECT id, subject, body_md, attachments FROM messages").fetchall()
         for msg in message_rows:

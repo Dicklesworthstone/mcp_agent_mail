@@ -29,6 +29,10 @@ class Project(SQLModel, table=True):
     human_key: str = Field(max_length=255, index=True)
     created_at: NaiveDatetime = Field(default_factory=_utcnow_naive)
     archived_at: Optional[NaiveDatetime] = Field(default=None)
+    # A project administrator is a separate capability from any agent identity.
+    # Only the digest is persisted; legacy projects remain unclaimed until an
+    # operator initializes the capability locally.
+    admin_token_hash: Optional[str] = Field(default=None, max_length=64)
 
 class Product(SQLModel, table=True):
     """Logical grouping across multiple repositories for product-wide inbox/search and threads."""

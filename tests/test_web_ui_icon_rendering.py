@@ -55,7 +55,7 @@ _INSTRUMENT_JS = """(selector) => {
 
 
 @pytest.fixture
-def live_ui(isolated_env) -> Iterator[str]:
+def live_ui(mail_operator_headers) -> Iterator[str]:
     """Serve the real HTTP app (isolated DB and storage) on an ephemeral localhost port."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -77,7 +77,7 @@ def live_ui(isolated_env) -> Iterator[str]:
         sock.close()
 
 
-def test_refresh_spinner_is_stable_and_icon_rendering_settles(live_ui: str) -> None:
+def test_refresh_spinner_is_stable_and_icon_rendering_settles(live_ui: str, mail_operator_headers) -> None:
     playwright_sync = pytest.importorskip("playwright.sync_api")
     try:
         pw_cm = playwright_sync.sync_playwright()
@@ -92,7 +92,7 @@ def test_refresh_spinner_is_stable_and_icon_rendering_settles(live_ui: str) -> N
             pytest.skip(f"Chromium not installed for Playwright: {exc}")
 
         try:
-            context = browser.new_context()
+            context = browser.new_context(extra_http_headers=mail_operator_headers)
             # Keep the first-visit tutorial overlay from covering the toolbar.
             context.add_init_script(
                 "try { localStorage.setItem('agentmail_tutorial_completed', 'true'); } catch (e) {}"

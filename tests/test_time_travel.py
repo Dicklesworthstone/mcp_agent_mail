@@ -117,7 +117,7 @@ async def _setup_time_travel_data(settings: _config.Settings) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_time_travel_page_renders(isolated_env):
+async def test_time_travel_page_renders(mail_operator_headers):
     """Test GET /mail/archive/time-travel returns the time travel page."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -126,14 +126,14 @@ async def test_time_travel_page_renders(isolated_env):
     await _setup_time_travel_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/archive/time-travel")
         assert resp.status_code == 200
         assert "text/html" in resp.headers.get("content-type", "")
 
 
 @pytest.mark.asyncio
-async def test_time_travel_page_lists_projects(isolated_env):
+async def test_time_travel_page_lists_projects(mail_operator_headers):
     """Test time travel page includes available projects."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -142,7 +142,7 @@ async def test_time_travel_page_lists_projects(isolated_env):
     await _setup_time_travel_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/archive/time-travel")
         assert resp.status_code == 200
         # Page should contain project information
@@ -155,7 +155,7 @@ async def test_time_travel_page_lists_projects(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_time_travel_snapshot_valid_timestamp(isolated_env):
+async def test_time_travel_snapshot_valid_timestamp(mail_operator_headers):
     """Test snapshot retrieval with valid timestamp."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -167,7 +167,7 @@ async def test_time_travel_snapshot_valid_timestamp(isolated_env):
     future_ts = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get(
             "/mail/archive/time-travel/snapshot",
             params={
@@ -184,7 +184,7 @@ async def test_time_travel_snapshot_valid_timestamp(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_time_travel_snapshot_past_timestamp(isolated_env):
+async def test_time_travel_snapshot_past_timestamp(mail_operator_headers):
     """Test snapshot retrieval with timestamp before any commits."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -196,7 +196,7 @@ async def test_time_travel_snapshot_past_timestamp(isolated_env):
     past_ts = "2000-01-01T00:00:00Z"
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get(
             "/mail/archive/time-travel/snapshot",
             params={
@@ -212,7 +212,7 @@ async def test_time_travel_snapshot_past_timestamp(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_time_travel_snapshot_utc_timestamp(isolated_env):
+async def test_time_travel_snapshot_utc_timestamp(mail_operator_headers):
     """Test snapshot with UTC timestamp (Z suffix)."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -223,7 +223,7 @@ async def test_time_travel_snapshot_utc_timestamp(isolated_env):
     utc_ts = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get(
             "/mail/archive/time-travel/snapshot",
             params={
@@ -238,7 +238,7 @@ async def test_time_travel_snapshot_utc_timestamp(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_time_travel_snapshot_timezone_offset(isolated_env):
+async def test_time_travel_snapshot_timezone_offset(mail_operator_headers):
     """Test snapshot with timezone offset timestamp."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -250,7 +250,7 @@ async def test_time_travel_snapshot_timezone_offset(isolated_env):
     ts_with_tz = "2099-12-31T23:59:59+05:30"
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get(
             "/mail/archive/time-travel/snapshot",
             params={
@@ -265,7 +265,7 @@ async def test_time_travel_snapshot_timezone_offset(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_time_travel_snapshot_naive_timestamp(isolated_env):
+async def test_time_travel_snapshot_naive_timestamp(mail_operator_headers):
     """Test snapshot with naive timestamp (no timezone)."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -277,7 +277,7 @@ async def test_time_travel_snapshot_naive_timestamp(isolated_env):
     naive_ts = "2099-12-31T23:59:59"
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get(
             "/mail/archive/time-travel/snapshot",
             params={
@@ -297,7 +297,7 @@ async def test_time_travel_snapshot_naive_timestamp(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_time_travel_snapshot_invalid_timestamp_format(isolated_env):
+async def test_time_travel_snapshot_invalid_timestamp_format(mail_operator_headers):
     """Test snapshot with completely invalid timestamp format."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -306,7 +306,7 @@ async def test_time_travel_snapshot_invalid_timestamp_format(isolated_env):
     await _setup_time_travel_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get(
             "/mail/archive/time-travel/snapshot",
             params={
@@ -320,7 +320,7 @@ async def test_time_travel_snapshot_invalid_timestamp_format(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_time_travel_snapshot_missing_timestamp(isolated_env):
+async def test_time_travel_snapshot_missing_timestamp(mail_operator_headers):
     """Test snapshot with missing timestamp parameter."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -329,7 +329,7 @@ async def test_time_travel_snapshot_missing_timestamp(isolated_env):
     await _setup_time_travel_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get(
             "/mail/archive/time-travel/snapshot",
             params={
@@ -343,7 +343,7 @@ async def test_time_travel_snapshot_missing_timestamp(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_time_travel_snapshot_invalid_project(isolated_env):
+async def test_time_travel_snapshot_invalid_project(mail_operator_headers):
     """Test snapshot with invalid project slug."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -352,7 +352,7 @@ async def test_time_travel_snapshot_invalid_project(isolated_env):
     await ensure_schema()
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get(
             "/mail/archive/time-travel/snapshot",
             params={
@@ -366,7 +366,7 @@ async def test_time_travel_snapshot_invalid_project(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_time_travel_snapshot_invalid_agent_name(isolated_env):
+async def test_time_travel_snapshot_invalid_agent_name(mail_operator_headers):
     """Test snapshot with invalid agent name format."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -375,7 +375,7 @@ async def test_time_travel_snapshot_invalid_agent_name(isolated_env):
     await _setup_time_travel_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get(
             "/mail/archive/time-travel/snapshot",
             params={
@@ -389,7 +389,7 @@ async def test_time_travel_snapshot_invalid_agent_name(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_time_travel_snapshot_nonexistent_agent(isolated_env):
+async def test_time_travel_snapshot_nonexistent_agent(mail_operator_headers):
     """Test snapshot for agent that doesn't exist."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -398,7 +398,7 @@ async def test_time_travel_snapshot_nonexistent_agent(isolated_env):
     await _setup_time_travel_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get(
             "/mail/archive/time-travel/snapshot",
             params={
@@ -414,7 +414,7 @@ async def test_time_travel_snapshot_nonexistent_agent(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_time_travel_snapshot_nonexistent_project(isolated_env):
+async def test_time_travel_snapshot_nonexistent_project(mail_operator_headers):
     """Test snapshot for project that doesn't exist."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -423,7 +423,7 @@ async def test_time_travel_snapshot_nonexistent_project(isolated_env):
     await ensure_schema()
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get(
             "/mail/archive/time-travel/snapshot",
             params={
@@ -442,7 +442,7 @@ async def test_time_travel_snapshot_nonexistent_project(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_time_travel_snapshot_partial_date_format(isolated_env):
+async def test_time_travel_snapshot_partial_date_format(mail_operator_headers):
     """Test snapshot with partial date format (date only, no time)."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -451,7 +451,7 @@ async def test_time_travel_snapshot_partial_date_format(isolated_env):
     await _setup_time_travel_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get(
             "/mail/archive/time-travel/snapshot",
             params={
@@ -465,7 +465,7 @@ async def test_time_travel_snapshot_partial_date_format(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_time_travel_snapshot_leap_second(isolated_env):
+async def test_time_travel_snapshot_leap_second(mail_operator_headers):
     """Test snapshot with leap second timestamp."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -477,7 +477,7 @@ async def test_time_travel_snapshot_leap_second(isolated_env):
     leap_ts = "2016-12-31T23:59:60Z"
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get(
             "/mail/archive/time-travel/snapshot",
             params={
@@ -491,7 +491,7 @@ async def test_time_travel_snapshot_leap_second(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_time_travel_snapshot_negative_timezone(isolated_env):
+async def test_time_travel_snapshot_negative_timezone(mail_operator_headers):
     """Test snapshot with negative timezone offset."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -502,7 +502,7 @@ async def test_time_travel_snapshot_negative_timezone(isolated_env):
     ts_negative_tz = "2099-12-31T23:59:59-08:00"
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get(
             "/mail/archive/time-travel/snapshot",
             params={
@@ -517,7 +517,7 @@ async def test_time_travel_snapshot_negative_timezone(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_time_travel_snapshot_epoch(isolated_env):
+async def test_time_travel_snapshot_epoch(mail_operator_headers):
     """Test snapshot at Unix epoch."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -528,7 +528,7 @@ async def test_time_travel_snapshot_epoch(isolated_env):
     epoch_ts = "1970-01-01T00:00:00Z"
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get(
             "/mail/archive/time-travel/snapshot",
             params={
@@ -549,7 +549,7 @@ async def test_time_travel_snapshot_epoch(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_time_travel_snapshot_response_structure(isolated_env):
+async def test_time_travel_snapshot_response_structure(mail_operator_headers):
     """Test that snapshot response has expected structure."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -560,7 +560,7 @@ async def test_time_travel_snapshot_response_structure(isolated_env):
     future_ts = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get(
             "/mail/archive/time-travel/snapshot",
             params={
@@ -587,7 +587,7 @@ async def test_time_travel_snapshot_response_structure(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_time_travel_snapshot_message_fields(isolated_env):
+async def test_time_travel_snapshot_message_fields(mail_operator_headers):
     """Test that messages in snapshot have expected fields."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -598,7 +598,7 @@ async def test_time_travel_snapshot_message_fields(isolated_env):
     future_ts = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get(
             "/mail/archive/time-travel/snapshot",
             params={
@@ -624,7 +624,7 @@ async def test_time_travel_snapshot_message_fields(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_time_travel_snapshot_xss_in_project(isolated_env):
+async def test_time_travel_snapshot_xss_in_project(mail_operator_headers):
     """Test XSS prevention in project parameter."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -633,7 +633,7 @@ async def test_time_travel_snapshot_xss_in_project(isolated_env):
     await ensure_schema()
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get(
             "/mail/archive/time-travel/snapshot",
             params={
@@ -649,7 +649,7 @@ async def test_time_travel_snapshot_xss_in_project(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_time_travel_snapshot_xss_in_agent(isolated_env):
+async def test_time_travel_snapshot_xss_in_agent(mail_operator_headers):
     """Test XSS prevention in agent parameter."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -658,7 +658,7 @@ async def test_time_travel_snapshot_xss_in_agent(isolated_env):
     await _setup_time_travel_data(settings)
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get(
             "/mail/archive/time-travel/snapshot",
             params={
@@ -677,7 +677,7 @@ async def test_time_travel_snapshot_xss_in_agent(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_time_travel_page_no_projects(isolated_env):
+async def test_time_travel_page_no_projects(mail_operator_headers):
     """Test time travel page when no projects exist."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -686,14 +686,14 @@ async def test_time_travel_page_no_projects(isolated_env):
     await ensure_schema()
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get("/mail/archive/time-travel")
         # Should still render, possibly with empty project list
         assert resp.status_code == 200
 
 
 @pytest.mark.asyncio
-async def test_time_travel_snapshot_project_no_messages(isolated_env):
+async def test_time_travel_snapshot_project_no_messages(mail_operator_headers):
     """Test snapshot for project with no messages."""
     settings = _config.get_settings()
     server = build_mcp_server()
@@ -720,7 +720,7 @@ async def test_time_travel_snapshot_project_no_messages(isolated_env):
     await ensure_archive(settings, "empty-project")
 
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test", headers=mail_operator_headers) as client:
         resp = await client.get(
             "/mail/archive/time-travel/snapshot",
             params={

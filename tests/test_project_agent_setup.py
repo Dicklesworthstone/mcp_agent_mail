@@ -20,7 +20,10 @@ Reference: mcp_agent_mail-mm2
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import threading
+import uuid
 from pathlib import Path
 
 import pytest
@@ -29,9 +32,10 @@ from fastmcp.exceptions import ToolError
 from sqlalchemy import text
 from sqlmodel import select
 
-from mcp_agent_mail.app import ToolExecutionError, _get_agent, _get_agents_batch, build_mcp_server
-from mcp_agent_mail.db import get_session
-from mcp_agent_mail.models import Project
+from mcp_agent_mail.app import ToolExecutionError, _ensure_project, _get_agent, _get_agents_batch, build_mcp_server
+from mcp_agent_mail.config import clear_settings_cache
+from mcp_agent_mail.db import ensure_schema, get_session
+from mcp_agent_mail.models import Agent, Project, WindowIdentity
 
 # ============================================================================
 # Helper: Direct SQL verification
@@ -799,3 +803,322 @@ async def test_get_agents_batch_placeholder_detection(isolated_env):
     with pytest.raises(ToolExecutionError) as exc_info:
         await _get_agents_batch(project, ["YOUR_AGENT_NAME"])
     assert exc_info.value.error_type == "CONFIGURATION_ERROR"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["register_agent", "create_agent_identity", "macro_start_session", "macro_prepare_thread"])
+async def test_project_membership_required_for_every_registration_entry_point(isolated_env, tool):
+    """Issue #283: knowing a project key cannot mint an identity or a token."""
+    server = build_mcp_server()
+    key = "/security/registration"
+    async with Client(server) as owner:
+        created = (await owner.call_tool("ensure_project", {"human_key": key})).data
+        await owner.call_tool("register_agent", {"project_key": key, "program": "test", "model": "test"})
+    arguments = {"project_key": key, "program": "test", "model": "test"}
+    if tool == "macro_start_session":
+        arguments["human_key"] = arguments.pop("project_key")
+    elif tool == "macro_prepare_thread":
+        arguments["thread_id"] = "security-thread"
+    async with Client(server) as outsider:
+        with pytest.raises(ToolError, match="membership"):
+            await outsider.call_tool(tool, arguments)
+        with pytest.raises(ToolError, match="project_token"):
+            await outsider.call_tool(tool, {**arguments, "project_token": "wrong-project-token"})
+        with pytest.raises(ToolError, match="membership"):
+            await outsider.call_tool("ensure_project", {"human_key": key})
+    assert await count_agents_in_project(created["id"]) == 1
+    assert (await _load_project(key)).archived_at is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["archive_project", "unarchive_project", "hard_delete_project"])
+async def test_agent_credentials_and_sessions_never_authorize_project_administration(isolated_env, tool):
+    """A legitimate member can invite agents but cannot destroy the project."""
+    server = build_mcp_server()
+    key = "/security/admin"
+    async with Client(server) as owner:
+        project = (await owner.call_tool("ensure_project", {"human_key": key})).data
+        member = (await owner.call_tool("register_agent", {
+            "project_key": key, "name": "BlueLake", "program": "test", "model": "test",
+        })).data
+    arguments = {"project_key": key}
+    if tool == "hard_delete_project":
+        arguments["confirmation"] = "I UNDERSTAND"
+    async with Client(server) as worker:
+        await worker.call_tool("register_agent", {
+            "project_key": key, "name": member["name"], "program": "test", "model": "test",
+            "registration_token": member["registration_token"],
+        })
+        invited = (await worker.call_tool("create_agent_identity", {
+            "project_key": key, "program": "test", "model": "test",
+        })).data
+        for credential in (None, member["registration_token"], invited["registration_token"]):
+            params = dict(arguments)
+            if credential is not None:
+                params["project_token"] = credential
+            with pytest.raises(ToolError, match="requires project_token"):
+                await worker.call_tool(tool, params)
+    assert await count_agents_in_project(project["id"]) == 2
+    assert (await _load_project(key)).archived_at is None
+    async with Client(server) as administrator:
+        result = await administrator.call_tool(tool, {**arguments, "project_token": project["project_token"]})
+        assert result.data["status"] in {"archived", "active", "hard_deleted"}
+
+
+@pytest.mark.asyncio
+async def test_project_token_is_returned_only_to_creator_and_never_in_metadata(isolated_env):
+    server = build_mcp_server()
+    key = "/security/private-project"
+    async with Client(server) as owner:
+        project = (await owner.call_tool("ensure_project", {"human_key": key})).data
+        token = project["project_token"]
+        stored = await _load_project(key)
+        assert stored.admin_token_hash == hashlib.sha256(token.encode()).hexdigest()
+        repeated = (await owner.call_tool("ensure_project", {"human_key": key})).data
+        assert "project_token" not in repeated
+        for uri in ("resource://tooling/projects", f"resource://project/{project['slug']}?format=json"):
+            contents = await owner.read_resource(uri)
+            serialized = "".join(getattr(item, "text", "") for item in contents)
+            assert key in serialized
+            assert token not in serialized
+            assert stored.admin_token_hash not in serialized
+    async with Client(server) as outsider:
+        contents = await outsider.read_resource("resource://tooling/projects")
+        assert json.loads(contents[0].text) == []
+        with pytest.raises(Exception, match="membership"):
+            await outsider.read_resource(f"resource://project/{project['slug']}?format=json")
+        with pytest.raises(Exception, match="membership"):
+            await outsider.read_resource(f"resource://agents/{project['slug']}?format=json")
+
+
+@pytest.mark.asyncio
+async def test_legacy_empty_project_cannot_be_claimed_by_first_registration(isolated_env):
+    key = "/security/legacy-empty"
+    await _ensure_project(key)
+    server = build_mcp_server()
+    async with Client(server) as outsider:
+        with pytest.raises(ToolError, match="membership"):
+            await outsider.call_tool("ensure_project", {"human_key": key})
+        with pytest.raises(ToolError, match="membership"):
+            await outsider.call_tool("register_agent", {"project_key": key, "program": "test", "model": "test"})
+        with pytest.raises(ToolError, match="requires project_token"):
+            await outsider.call_tool("archive_project", {"project_key": key})
+    stored = await _load_project(key)
+    assert stored.admin_token_hash is None
+    assert stored.id is not None
+    assert await count_agents_in_project(stored.id) == 0
+
+
+@pytest.mark.asyncio
+async def test_concurrent_project_creation_has_exactly_one_administrator(isolated_env):
+    server = build_mcp_server()
+    await ensure_schema()
+    key = "/security/concurrent-bootstrap"
+
+    async def create_project():
+        async with Client(server) as client:
+            return await client.call_tool("ensure_project", {"human_key": key})
+
+    results = await asyncio.gather(*(create_project() for _ in range(4)), return_exceptions=True)
+    winners = [result for result in results if not isinstance(result, BaseException)]
+    assert len(winners) == 1
+    assert all(isinstance(result, ToolError) for result in results if isinstance(result, BaseException))
+    stored = await _load_project(key)
+    assert stored.admin_token_hash == hashlib.sha256(winners[0].data["project_token"].encode()).hexdigest()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_named_registration_never_returns_another_callers_token(isolated_env):
+    server = build_mcp_server()
+    key = "/security/concurrent-registration"
+    async with Client(server) as owner:
+        project = (await owner.call_tool("ensure_project", {"human_key": key})).data
+
+    async def register(name):
+        async with Client(server) as client:
+            return await client.call_tool("register_agent", {
+                "project_key": key, "project_token": project["project_token"],
+                "name": "BlueLake", "program": name, "model": "test",
+            })
+
+    results = await asyncio.gather(register("first-caller"), register("second-caller"), return_exceptions=True)
+    winners = [result for result in results if not isinstance(result, BaseException)]
+    failures = [result for result in results if isinstance(result, BaseException)]
+    assert len(winners) == 1
+    assert len(failures) == 1
+    assert isinstance(failures[0], ToolError)
+    assert "existing agent" in str(failures[0])
+    async with get_session() as session:
+        agent = await session.get(Agent, winners[0].data["id"])
+        assert agent is not None
+        assert agent.program == winners[0].data["program"]
+        assert agent.registration_token == winners[0].data["registration_token"]
+
+
+@pytest.mark.asyncio
+async def test_project_admin_binding_revoked_on_rotation_and_project_id_reuse(isolated_env):
+    server = build_mcp_server()
+    key = "/security/rotation"
+    async with Client(server) as owner:
+        original = (await owner.call_tool("ensure_project", {"human_key": key})).data
+        replacement_token = "rotated-project-test-capability"
+        async with get_session() as session:
+            record = await session.get(Project, original["id"])
+            assert record is not None
+            record.admin_token_hash = hashlib.sha256(replacement_token.encode()).hexdigest()
+            session.add(record)
+            await session.commit()
+        for token in (None, original["project_token"]):
+            params = {"project_key": key}
+            if token is not None:
+                params["project_token"] = token
+            with pytest.raises(ToolError, match="requires project_token"):
+                await owner.call_tool("archive_project", params)
+        await owner.call_tool("hard_delete_project", {
+            "project_key": key, "confirmation": "I UNDERSTAND", "project_token": replacement_token,
+        })
+        async with Client(server) as new_owner:
+            replacement = (await new_owner.call_tool("ensure_project", {"human_key": key})).data
+        assert replacement["id"] == original["id"]  # Exercise SQLite's real primary-key reuse.
+        with pytest.raises(ToolError, match="requires project_token"):
+            await owner.call_tool("archive_project", {"project_key": key})
+        assert (await _load_project(key)).archived_at is None
+
+
+@pytest.mark.asyncio
+async def test_cross_project_contact_cannot_register_target_without_membership(isolated_env):
+    server = build_mcp_server()
+    async with Client(server) as victim:
+        target = (await victim.call_tool("ensure_project", {"human_key": "/security/contact-target"})).data
+    async with Client(server) as caller:
+        await caller.call_tool("ensure_project", {"human_key": "/security/contact-source"})
+        member = (await caller.call_tool("register_agent", {
+            "project_key": "/security/contact-source", "program": "test", "model": "test",
+        })).data
+        with pytest.raises(ToolError, match="membership"):
+            await caller.call_tool("request_contact", {
+                "project_key": "/security/contact-source", "from_agent": member["name"],
+                "to_project": "/security/contact-target", "to_agent": "BlueLake", "register_if_missing": True,
+            })
+    assert await count_agents_in_project(target["id"]) == 0
+
+
+@pytest.mark.asyncio
+async def test_window_uuid_and_normalized_name_are_not_credentials(isolated_env, monkeypatch):
+    monkeypatch.setenv("MCP_AGENT_MAIL_WINDOW_ID", str(uuid.uuid4()))
+    clear_settings_cache()
+    server = build_mcp_server()
+    key = "/security/window"
+    async with Client(server) as owner:
+        await owner.call_tool("ensure_project", {"human_key": key})
+        victim = (await owner.call_tool("register_agent", {
+            "project_key": key, "name": "BlueLake", "program": "victim", "model": "test",
+        })).data
+        member = (await owner.call_tool("register_agent", {
+            "project_key": key, "name": "RedStone", "program": "member", "model": "test",
+        })).data
+    async with Client(server) as outsider:
+        with pytest.raises(ToolError, match="requires registration_token"):
+            await outsider.call_tool("whois", {"project_key": key, "agent_name": victim["name"]})
+    async with Client(server) as worker:
+        await worker.call_tool("register_agent", {
+            "project_key": key, "name": member["name"], "program": "member", "model": "test",
+            "registration_token": member["registration_token"],
+        })
+        for name in (None, "Blue Lake"):
+            params = {"project_key": key, "program": "attacker", "model": "test"}
+            if name is not None:
+                params["name"] = name
+            with pytest.raises(ToolError, match="existing agent"):
+                await worker.call_tool("register_agent", params)
+    async with get_session() as session:
+        record = await session.get(Agent, victim["id"])
+        assert record is not None
+        assert record.registration_token == victim["registration_token"]
+        assert record.program == "victim"
+
+
+@pytest.mark.asyncio
+async def test_agent_session_binding_revoked_when_registration_token_rotates(isolated_env):
+    server = build_mcp_server()
+    key = "/security/agent-rotation"
+    async with Client(server) as owner:
+        await owner.call_tool("ensure_project", {"human_key": key})
+        member = (await owner.call_tool("register_agent", {
+            "project_key": key, "program": "test", "model": "test",
+        })).data
+        async with get_session() as session:
+            record = await session.get(Agent, member["id"])
+            assert record is not None
+            record.registration_token = "rotated-agent-test-credential"
+            session.add(record)
+            await session.commit()
+        with pytest.raises(ToolError, match="requires registration_token"):
+            await owner.call_tool("whois", {"project_key": key, "agent_name": member["name"]})
+
+
+@pytest.mark.asyncio
+async def test_window_metadata_and_mutations_require_project_authority(isolated_env, monkeypatch):
+    window_uuid = str(uuid.uuid4())
+    monkeypatch.setenv("MCP_AGENT_MAIL_WINDOW_ID", window_uuid)
+    clear_settings_cache()
+    server = build_mcp_server()
+    key = "/security/window-authority"
+    async with Client(server) as owner:
+        project = (await owner.call_tool("ensure_project", {"human_key": key})).data
+        member = (await owner.call_tool("register_agent", {
+            "project_key": key, "name": "BlueLake", "program": "test", "model": "test",
+        })).data
+    async with Client(server) as worker:
+        with pytest.raises(ToolError, match="membership"):
+            await worker.call_tool("list_window_identities", {"project_key": key})
+        await worker.call_tool("register_agent", {
+            "project_key": key, "name": member["name"], "program": "test", "model": "test",
+            "registration_token": member["registration_token"],
+        })
+        listed = await worker.call_tool("list_window_identities", {"project_key": key})
+        assert listed.data["count"] == 1
+        with pytest.raises(ToolError, match="requires project_token"):
+            await worker.call_tool("rename_window", {
+                "project_key": key, "window_uuid": window_uuid, "new_display_name": "RedStone",
+            })
+        with pytest.raises(ToolError, match="requires project_token"):
+            await worker.call_tool("expire_window", {"project_key": key, "window_uuid": window_uuid})
+    async with get_session() as session:
+        identity = (await session.execute(select(WindowIdentity))).scalars().one()
+        assert identity.display_name == "BlueLake"
+    async with Client(server) as administrator:
+        await administrator.call_tool("rename_window", {
+            "project_key": key, "window_uuid": window_uuid, "new_display_name": "RedStone",
+            "project_token": project["project_token"],
+        })
+        expired = await administrator.call_tool("expire_window", {"project_key": key, "window_uuid": window_uuid})
+        assert expired.data["expired"] is True
+
+
+@pytest.mark.asyncio
+async def test_product_links_require_admin_and_metadata_is_filtered(isolated_env, monkeypatch):
+    monkeypatch.setenv("WORKTREES_ENABLED", "true")
+    clear_settings_cache()
+    server = build_mcp_server()
+    async with Client(server) as first_owner:
+        first = (await first_owner.call_tool("ensure_project", {"human_key": "/security/product-first"})).data
+        product = (await first_owner.call_tool("ensure_product", {"name": "Security Product"})).data
+        await first_owner.call_tool("products_link", {
+            "project_key": first["human_key"], "product_key": product["product_uid"],
+        })
+        async with Client(server) as second_owner:
+            second = (await second_owner.call_tool("ensure_project", {"human_key": "/security/product-second"})).data
+            with pytest.raises(ToolError, match="requires project_token"):
+                await second_owner.call_tool("products_link", {
+                    "project_key": first["human_key"], "product_key": product["product_uid"],
+                })
+            await second_owner.call_tool("products_link", {
+                "project_key": second["human_key"], "product_key": product["product_uid"],
+            })
+        contents = await first_owner.read_resource(f"resource://product/{product['product_uid']}?format=json")
+        payload = json.loads(contents[0].text)
+        assert [project["id"] for project in payload["projects"]] == [first["id"]]
+    async with Client(server) as outsider:
+        with pytest.raises(Exception, match="membership"):
+            await outsider.read_resource(f"resource://product/{product['product_uid']}?format=json")
