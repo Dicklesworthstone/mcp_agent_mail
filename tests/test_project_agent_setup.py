@@ -1122,3 +1122,109 @@ async def test_product_links_require_admin_and_metadata_is_filtered(isolated_env
     async with Client(server) as outsider:
         with pytest.raises(Exception, match="membership"):
             await outsider.read_resource(f"resource://product/{product['product_uid']}?format=json")
+
+
+async def _count_messages_in_project(project_id: int) -> int:
+    async with get_session() as session:
+        result = await session.execute(
+            text("SELECT COUNT(*) FROM messages WHERE project_id = :pid"), {"pid": project_id},
+        )
+        return result.scalar() or 0
+
+
+async def _project_with_topic_message(server, key: str) -> tuple[dict, dict]:
+    async with Client(server) as owner:
+        project = (await owner.call_tool("ensure_project", {"human_key": key})).data
+        agent = (await owner.call_tool("register_agent", {
+            "project_key": key, "program": "test", "model": "test",
+        })).data
+        await owner.call_tool("send_message", {
+            "project_key": key, "sender_name": agent["name"], "to": [agent["name"]],
+            "subject": "plan", "body_md": "confidential body", "topic": "secrets",
+            "sender_token": agent["registration_token"],
+        })
+    return project, agent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["fetch_topic", "summarize_recent", "fetch_summary"])
+async def test_project_wide_reads_require_membership(isolated_env, tool):
+    """#285 class: knowing a project key must not expose its mail through project-wide reads."""
+    server = build_mcp_server()
+    key = f"/security/project-wide-{tool}"
+    project, agent = await _project_with_topic_message(server, key)
+    token = agent["registration_token"]
+    arguments: dict = {"project_key": key}
+    if tool == "fetch_topic":
+        arguments["topic_name"] = "secrets"
+    elif tool == "summarize_recent":
+        arguments["llm_mode"] = False
+    async with Client(server) as outsider:
+        with pytest.raises(ToolError, match="membership"):
+            await outsider.call_tool(tool, arguments)
+        with pytest.raises(ToolError, match="membership"):
+            await outsider.call_tool(tool, {**arguments, "registration_token": "not-a-member-token"})
+    async with Client(server) as member:
+        if tool == "fetch_summary":
+            await member.call_tool("summarize_recent", {"project_key": key, "llm_mode": False, "registration_token": token})
+        result = (await member.call_tool(tool, {**arguments, "registration_token": token})).data
+    if tool == "fetch_topic":
+        assert [message["body_md"] for message in result] == ["confidential body"]
+    elif tool == "summarize_recent":
+        assert result["source_message_count"] == 1
+    else:
+        assert len(result) == 1
+    async with Client(server) as administrator:
+        result = (await administrator.call_tool(tool, {**arguments, "project_token": project["project_token"]})).data
+        assert result
+
+
+@pytest.mark.asyncio
+async def test_purge_old_messages_requires_project_token(isolated_env):
+    """#283 class: the retention purge deletes a project's mail, so it is project administration."""
+    server = build_mcp_server()
+    key = "/security/purge"
+    project, agent = await _project_with_topic_message(server, key)
+    purge = {"project_key": key, "max_age_days": 0, "dry_run": False}
+    async with Client(server) as outsider:
+        with pytest.raises(ToolError, match="requires project_token"):
+            await outsider.call_tool("purge_old_messages", purge)
+    async with Client(server) as member:
+        await member.call_tool("fetch_inbox", {
+            "project_key": key, "agent_name": agent["name"], "registration_token": agent["registration_token"],
+        })
+        for credential in ({}, {"project_token": agent["registration_token"]}):
+            with pytest.raises(ToolError, match="requires project_token"):
+                await member.call_tool("purge_old_messages", {**purge, **credential})
+    assert await _count_messages_in_project(project["id"]) == 1
+    async with Client(server) as administrator:
+        purged = (await administrator.call_tool(
+            "purge_old_messages", {**purge, "project_token": project["project_token"]},
+        )).data
+    assert purged["messages_affected"] == 1
+    assert await _count_messages_in_project(project["id"]) == 0
+
+
+@pytest.mark.asyncio
+async def test_recent_tool_usage_hides_projects_the_caller_cannot_access(isolated_env):
+    """resource://tooling/recent must not enumerate what resource://tooling/projects hides."""
+    server = build_mcp_server()
+    key = "/security/recent-usage"
+    project, agent = await _project_with_topic_message(server, key)
+    async with Client(server) as outsider:
+        await outsider.call_tool("health_check", {})
+        recent = json.loads((await outsider.read_resource("resource://tooling/recent/3600"))[0].text)
+    serialized = json.dumps(recent)
+    assert key not in serialized
+    assert project["slug"] not in serialized
+    assert agent["name"] not in serialized
+    assert any(entry["tool"] == "health_check" for entry in recent["entries"])
+    async with Client(server) as member:
+        await member.call_tool("fetch_inbox", {
+            "project_key": key, "agent_name": agent["name"], "registration_token": agent["registration_token"],
+        })
+        recent = json.loads((await member.read_resource("resource://tooling/recent/3600"))[0].text)
+    assert any(
+        entry["tool"] == "send_message" and entry["project"] == key and entry["agent"] == agent["name"]
+        for entry in recent["entries"]
+    )

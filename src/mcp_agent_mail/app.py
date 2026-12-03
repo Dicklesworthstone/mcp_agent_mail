@@ -8668,11 +8668,18 @@ def build_mcp_server() -> FastMCP:
         project_key: str,
         max_age_days: Optional[int] = None,
         dry_run: bool = True,
+        project_token: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Purge messages older than max_age_days."""
+        """Purge messages older than max_age_days.
+
+        Deleting a project's mail is project administration, so it requires
+        the project_token (or a session already authenticated with it), never
+        an agent registration token.
+        """
         project = await _get_project_by_identifier(project_key)
         if not project:
             raise ValueError(f"Project '{project_key}' not found")
+        await _authenticate_project_admin(ctx, project, project_token, action="purge_old_messages")
 
         age_limit = max_age_days if max_age_days is not None else settings.retention_max_age_days
         cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=age_limit)
@@ -9808,6 +9815,7 @@ def build_mcp_server() -> FastMCP:
         unread_only: bool = False,
         registration_token: Optional[str] = None,
         format: Optional[str] = None,
+        project_token: Optional[str] = None,
     ) -> list[dict[str, Any]]:
         """
         Fetch all messages in a project with a given topic tag, regardless of recipient.
@@ -9833,6 +9841,12 @@ def build_mcp_server() -> FastMCP:
             excluded under this flag, because "unread" is only well-defined
             for a recipient row. A bare `fetch_topic` call does NOT mark
             messages read.
+        registration_token : Optional[str]
+            With agent_name, that agent's token. Without agent_name, any
+            active member's token proves project membership.
+        project_token : Optional[str]
+            The project administrator token, also accepted as proof of
+            membership when no agent_name is given.
 
         Returns
         -------
@@ -9841,10 +9855,10 @@ def build_mcp_server() -> FastMCP:
         """
         _validate_iso_timestamp(since_ts, "since_ts")
         project = await _get_project_by_identifier(project_key)
-        # Authentication is only required when unread_only=True (which needs a
-        # viewer's recipient rows). A bare fetch_topic call is project-scoped —
-        # it returns all messages with the given topic regardless of who sent or
-        # received them, so no per-agent visibility filter is applied.
+        # A bare fetch_topic call is project-scoped: it returns every message
+        # with the topic regardless of sender or recipient, so the caller must
+        # prove project membership (#285 class). unread_only additionally needs
+        # a specific viewer for its recipient rows.
         viewer: Agent | None = None
         if unread_only or agent_name:
             viewer = await _resolve_authenticated_agent(
@@ -9853,6 +9867,11 @@ def build_mcp_server() -> FastMCP:
                 agent_name=agent_name,
                 provided_token=registration_token,
                 token_param="registration_token",
+                action="fetch_topic",
+            )
+        else:
+            await _authenticate_project_member(
+                ctx, project, project_token=project_token, registration_token=registration_token,
                 action="fetch_topic",
             )
         if not topic_name or not topic_name.strip():
@@ -11113,6 +11132,8 @@ def build_mcp_server() -> FastMCP:
         llm_model: Optional[str] = None,
         max_messages: int = 500,
         format: Optional[str] = None,
+        project_token: Optional[str] = None,
+        registration_token: Optional[str] = None,
     ) -> dict[str, Any]:
         """Summarize all recent project messages within a time window.
 
@@ -11138,12 +11159,20 @@ def build_mcp_server() -> FastMCP:
             Maximum messages to include (default 500, capped at 500).
         format : str, optional
             Output format (json or toon).
+        project_token, registration_token : str, optional
+            Proof of project membership (the project token or any active
+            member's registration token) unless this session already
+            authenticated in the project.
         """
         import json as _json
 
         project = await _get_project_by_identifier(project_key)
         if project.id is None:
             raise ToolExecutionError("PROJECT_NOT_FOUND", "Project has no id.", recoverable=True)
+        await _authenticate_project_member(
+            ctx, project, project_token=project_token, registration_token=registration_token,
+            action="summarize_recent",
+        )
 
         max_messages = min(max_messages, 500)
         now = _naive_utc()
@@ -11350,6 +11379,8 @@ def build_mcp_server() -> FastMCP:
         since_hours: float = 24.0,
         limit: int = 5,
         format: Optional[str] = None,
+        project_token: Optional[str] = None,
+        registration_token: Optional[str] = None,
     ) -> list[dict[str, Any]]:
         """Retrieve stored project-wide summaries.
 
@@ -11363,12 +11394,20 @@ def build_mcp_server() -> FastMCP:
             Maximum summaries to return (default 5).
         format : str, optional
             Output format.
+        project_token, registration_token : str, optional
+            Proof of project membership (the project token or any active
+            member's registration token) unless this session already
+            authenticated in the project.
         """
         import json as _json
 
         project = await _get_project_by_identifier(project_key)
         if project.id is None:
             raise ToolExecutionError("PROJECT_NOT_FOUND", "Project has no id.", recoverable=True)
+        await _authenticate_project_member(
+            ctx, project, project_token=project_token, registration_token=registration_token,
+            action="fetch_summary",
+        )
 
         cutoff = _naive_utc() - timedelta(hours=since_hours)
         await ensure_schema()
@@ -13594,7 +13633,8 @@ def build_mcp_server() -> FastMCP:
         )
 
     @mcp.resource("resource://tooling/recent/{window_seconds}{?agent,project,format}", mime_type="application/json")
-    def tooling_recent_resource(
+    async def tooling_recent_resource(
+        ctx: Context,
         window_seconds: str,
         agent: Optional[str] = None,
         project: Optional[str] = None,
@@ -13618,6 +13658,24 @@ def build_mcp_server() -> FastMCP:
         except Exception:
             win = 60
         cutoff = datetime.now(timezone.utc) - timedelta(seconds=max(1, win))
+        # Usage records carry raw project keys and agent names. Show a
+        # project-scoped record only to a caller who may access that project,
+        # so this resource cannot enumerate what resource://tooling/projects
+        # hides. Unknown keys (failed probes) are never shown.
+        access_by_key: dict[str, bool] = {}
+
+        async def _may_view(project_value: str) -> bool:
+            if project_value not in access_by_key:
+                try:
+                    candidate = await _get_project_by_identifier(project_value)
+                except Exception:
+                    # Unknown, malformed or placeholder keys: hide the record
+                    # rather than let one recorded probe break this resource.
+                    access_by_key[project_value] = False
+                else:
+                    access_by_key[project_value] = await _can_access_project(ctx, candidate)
+            return access_by_key[project_value]
+
         entries: list[dict[str, Any]] = []
         for ts, tool_name, proj, ag in list(RECENT_TOOL_USAGE):
             if ts < cutoff:
@@ -13625,6 +13683,10 @@ def build_mcp_server() -> FastMCP:
             if project and proj != project:
                 continue
             if agent and ag != agent:
+                continue
+            if proj is None:
+                ag = None
+            elif not await _may_view(proj):
                 continue
 
             record = {
