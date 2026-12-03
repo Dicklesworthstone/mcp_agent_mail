@@ -535,7 +535,8 @@ async def test_upgrade_path_reads_legacy_naive_sqlite_rows(isolated_env):
 
     server = build_mcp_server()
     async with Client(server) as client:
-        ensured = await client.call_tool("ensure_project", {"human_key": "/legacy/proj"})
+        # Opening an existing project requires membership proof (#283); the legacy agent's token is one.
+        ensured = await client.call_tool("ensure_project", {"human_key": "/legacy/proj", "registration_token": test_reg_id})
         assert ensured.data["slug"] == "legacy-proj"
 
         sent = await client.call_tool(

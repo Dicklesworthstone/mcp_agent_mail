@@ -49,6 +49,8 @@ async def test_identity_resource_supports_encoded_absolute_project_paths(isolate
     server = build_mcp_server()
 
     async with Client(server) as client:
+        # The identity resource is project-scoped (#283/#285): the caller must be able to access the project.
+        await client.call_tool("ensure_project", {"human_key": str(target)})
         encoded_target = quote(str(target), safe="")
         blocks = await client.read_resource(f"resource://identity/{encoded_target}")
 
