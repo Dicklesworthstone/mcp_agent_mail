@@ -22,10 +22,17 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 
+import httpx
 import pytest
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
@@ -1228,3 +1235,102 @@ async def test_recent_tool_usage_hides_projects_the_caller_cannot_access(isolate
         entry["tool"] == "send_message" and entry["project"] == key and entry["agent"] == agent["name"]
         for entry in recent["entries"]
     )
+
+
+_INSTALLER_BOOTSTRAP = r'''
+. "$LIB"
+init_colors
+key=$(json_escape_string "$TARGET")
+if bootstrap_project_credential "$URL" "$key" "$TARGET"; then echo "ENSURE=ok"; else echo "ENSURE=failed"; fi
+response=$(curl -sS --max-time 20 -H "Content-Type: application/json" \
+  -d "{\"jsonrpc\":\"2.0\",\"id\":\"2\",\"method\":\"tools/call\",\"params\":{\"name\":\"register_agent\",\"arguments\":{\"project_key\":${key},\"program\":\"test\",\"model\":\"test\"${PROJECT_CREDENTIAL_ARGS}}}}" \
+  "$URL")
+echo "REGISTRATION_TOKEN=$(extract_registered_registration_token "$response")"
+'''
+
+
+@pytest.mark.skipif(not (shutil.which("bash") and shutil.which("curl")), reason="installer helpers need bash and curl")
+def test_installer_bootstrap_carries_project_credential_into_registration(tmp_path):
+    """The integrate_*.sh bootstrap still registers an agent under project capabilities.
+
+    Each installer request is its own MCP session, so ensure_project's one-time
+    project_token must reach register_agent explicitly. Runs scripts/lib.sh with
+    curl against a live server: a new project registers with the minted token
+    (shown once on stderr), an existing project is refused without a credential,
+    and AGENT_MAIL_PROJECT_TOKEN lets a later installer run join it.
+    """
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    (tmp_path / "home").mkdir()
+    server_env = {
+        **os.environ,
+        "HOME": str(tmp_path / "home"),
+        "STORAGE_ROOT": str(tmp_path / "storage"),
+        "DATABASE_URL": f"sqlite+aiosqlite:///{tmp_path / 'db.sqlite3'}",
+        "HTTP_PATH": "/api/",
+        "HTTP_BEARER_TOKEN": "",
+        "HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED": "true",
+        "LLM_ENABLED": "false",
+        "TOOLS_LOG_ENABLED": "false",
+    }
+    server = subprocess.Popen(
+        [sys.executable, "-m", "mcp_agent_mail.http", "--host", "127.0.0.1", "--port", str(port), "--log-level", "warning"],
+        cwd=tmp_path, env=server_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while True:
+            try:
+                if httpx.get(f"http://127.0.0.1:{port}/health/liveness", timeout=2).status_code == 200:
+                    break
+            except httpx.HTTPError:
+                pass
+            assert server.poll() is None, "server exited during startup"
+            assert time.monotonic() < deadline, "server did not become ready"
+            time.sleep(0.25)
+
+        lib = Path(__file__).resolve().parents[1] / "scripts" / "lib.sh"
+
+        def run_installer(target: str, extra_env: dict[str, str]) -> tuple[dict[str, str], str]:
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(tmp_path / "home"), "NO_COLOR": "1",
+                "LIB": str(lib), "URL": f"http://127.0.0.1:{port}/api/", "TARGET": target, **extra_env,
+            }
+            done = subprocess.run(["bash", "-c", _INSTALLER_BOOTSTRAP], env=env, capture_output=True, text=True, timeout=120)
+            assert done.returncode == 0, done.stderr
+            fields = dict(line.split("=", 1) for line in done.stdout.splitlines() if line.startswith(("ENSURE=", "REGISTRATION_TOKEN=")))
+            return fields, done.stderr
+
+        def shown_project_token(notice: str) -> str:
+            assert "shown only this once:\n" in notice, notice
+            return notice.split("shown only this once:\n", 1)[1].splitlines()[0].strip()
+
+        first = str(tmp_path / "installed-project")
+        created, notice = run_installer(first, {})
+        assert created["ENSURE"] == "ok"
+        assert created["REGISTRATION_TOKEN"], "registration into the new project must succeed"
+        project_token = shown_project_token(notice)
+        assert project_token
+
+        refused, notice = run_installer(first, {})
+        assert refused == {"ENSURE": "failed", "REGISTRATION_TOKEN": ""}
+        assert "shown only this once" not in notice
+
+        joined, _ = run_installer(first, {"AGENT_MAIL_PROJECT_TOKEN": project_token})
+        assert joined["ENSURE"] == "ok"
+        assert joined["REGISTRATION_TOKEN"]
+        assert joined["REGISTRATION_TOKEN"] != created["REGISTRATION_TOKEN"]
+
+        # A token for another project in the environment must not cost a new project its token.
+        second, notice = run_installer(str(tmp_path / "second-project"), {"AGENT_MAIL_PROJECT_TOKEN": project_token})
+        assert second["ENSURE"] == "ok"
+        assert second["REGISTRATION_TOKEN"]
+        assert shown_project_token(notice) not in {"", project_token}
+    finally:
+        server.terminate()
+        try:
+            server.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            server.wait(timeout=20)

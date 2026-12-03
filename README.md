@@ -2201,6 +2201,8 @@ uv run python -m mcp_agent_mail.cli projects rotate-token /absolute/project/path
 
 The command prints one JSON object containing `project_token`. It uses the server's configured database; keep the output private. Rotation revokes the previous project token and its MCP administrator session bindings. Existing agent credentials remain separate. Project archive, unarchive, and hard-delete MCP calls use `project_token`; the local hard-delete command uses `--project-token` and still requires its explicit confirmation phrase.
 
+The `scripts/integrate_*.sh` installers follow the same rules. When an installer creates the project, it prints the new `project_token` once (on stderr, even with `--quiet`) and uses it to register the setup agent. To run an installer again for an existing project, export `AGENT_MAIL_PROJECT_TOKEN` with that project's token first; without it, registration is refused and the installer explains how to obtain one.
+
 | Credential | Project reads | Register a new project member | Project archive/delete or web mutation |
 | :-- | :-- | :-- | :-- |
 | No credential / project path only | Denied | Denied for existing projects | Denied |

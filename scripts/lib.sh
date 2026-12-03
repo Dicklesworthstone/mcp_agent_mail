@@ -959,6 +959,123 @@ extract_registered_registration_token() {
   echo "$token"
 }
 
+# Extract the one-time project_token from an ensure_project JSON-RPC response.
+#
+# The server returns project_token only to the call that creates the project;
+# it is the project's administrator credential and is never shown again.
+extract_created_project_token() {
+  local response="$1"
+  if [[ -z "$response" ]]; then
+    echo ""
+    return
+  fi
+  local token=""
+  if command -v jq >/dev/null 2>&1; then
+    token=$(echo "$response" | jq -r '.result.content[0].text // empty' 2>/dev/null | jq -r '.project_token // empty' 2>/dev/null || echo "")
+  else
+    token=$(echo "$response" | uv run python -c 'import sys,json; r=json.load(sys.stdin); c=r.get("result",{}).get("content",[]); print(json.loads(c[0]["text"]).get("project_token","") if c else "")' 2>/dev/null || echo "")
+  fi
+  echo "$token"
+}
+
+# Show a newly created project's administrator token exactly once.
+#
+# Written to stderr even when QUIET=1: the server never returns it again, so a
+# suppressed notice would leave the project without an administrator credential.
+report_created_project_token() {
+  local token="$1" human_key="$2"
+  [[ -n "$token" ]] || return 0
+  {
+    printf '%s\n' "Agent Mail created project ${human_key}. Its administrator token is shown only this once:"
+    printf '  %s\n' "$token"
+    printf '%s\n' "Store it privately (for example as AGENT_MAIL_PROJECT_TOKEN). Registering agents in this project later, and archiving or deleting it, require this token."
+  } >&2
+}
+
+# JSON fragment that adds a project credential to register_agent arguments.
+#
+# Joining an existing project requires proof of membership, and each installer
+# request is a separate MCP session. Use the token ensure_project just returned
+# for a new project, else AGENT_MAIL_PROJECT_TOKEN from the environment. Echoes
+# ',"project_token":"..."' or an empty string.
+project_token_arguments_fragment() {
+  local token="${1:-}"
+  [[ -n "$token" ]] || token="${AGENT_MAIL_PROJECT_TOKEN:-}"
+  if [[ -z "$token" ]]; then
+    echo ""
+    return 0
+  fi
+  local token_esc
+  token_esc=$(json_escape_string "$token") || return 1
+  echo ",\"project_token\":${token_esc}"
+}
+
+# Explain how to register into an existing project when no credential was available.
+warn_missing_project_credential() {
+  local fragment="$1" target_dir="$2"
+  [[ -z "$fragment" ]] || return 0
+  log_warn "No project credential available: registration fails if this project already existed."
+  log_warn "Set AGENT_MAIL_PROJECT_TOKEN to the project's token and re-run. If it was lost, a server operator can issue a new one:"
+  log_warn "  uv run python -m mcp_agent_mail.cli projects rotate-token ${target_dir}"
+}
+
+# True when a JSON-RPC response is missing, an RPC error, or a tool error.
+# Tool errors arrive as HTTP 200, so curl -f alone cannot detect them.
+jsonrpc_tool_call_failed() {
+  local response="$1"
+  [[ -n "$response" ]] || return 0
+  if command -v jq >/dev/null 2>&1; then
+    echo "$response" | jq -e '(.error != null) or (.result.isError == true)' >/dev/null 2>&1
+    return $?
+  fi
+  [[ "$response" == *'"isError":true'* || "$response" == *'"isError": true'* || "$response" == *'"error":'* ]]
+}
+
+# POST one ensure_project call; echoes the response body, or nothing on transport failure.
+# Usage: ensure_project_request "$url" "$human_key_json" "$extra_arguments_fragment" [curl auth args...]
+ensure_project_request() {
+  local url="$1" human_key_json="$2" extra="$3"
+  shift 3
+  curl -fsS --connect-timeout 2 --max-time 5 --retry 0 -H "Content-Type: application/json" "$@" \
+      -d "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"tools/call\",\"params\":{\"name\":\"ensure_project\",\"arguments\":{\"human_key\":${human_key_json}${extra}}}}" \
+      "$url" 2>/dev/null || true
+}
+
+# Installer bootstrap: ensure_project, then prepare the credential register_agent needs.
+#
+# Each installer request is a separate MCP session, so a project created here can
+# only be joined by passing its one-time project_token on to register_agent; an
+# existing project needs AGENT_MAIL_PROJECT_TOKEN (ensure_project also requires it).
+# The first call carries no credential so that creating a new project always
+# returns its token, even when AGENT_MAIL_PROJECT_TOKEN belongs to another project.
+# Usage: bootstrap_project_credential "$url" "$human_key_json" "$target_dir" [curl auth args...]
+# Sets PROJECT_CREDENTIAL_ARGS to ',"project_token":"..."' or ''. Returns 1 if
+# ensure_project failed (the caller decides how to report it).
+bootstrap_project_credential() {
+  local url="$1" human_key_json="$2" target_dir="$3"
+  shift 3
+  PROJECT_CREDENTIAL_ARGS=""
+  local response token env_args
+  response=$(ensure_project_request "$url" "$human_key_json" "" "$@")
+  token=$(extract_created_project_token "$response")
+  if [[ -n "$token" ]]; then
+    report_created_project_token "$token" "$target_dir"
+    PROJECT_CREDENTIAL_ARGS=$(project_token_arguments_fragment "$token") || { PROJECT_CREDENTIAL_ARGS=""; return 1; }
+    return 0
+  fi
+  # Existing project (or the server refused): prove membership with the operator-supplied token.
+  env_args=$(project_token_arguments_fragment "") || return 1
+  if [[ -n "$env_args" ]]; then
+    response=$(ensure_project_request "$url" "$human_key_json" "$env_args" "$@")
+  fi
+  PROJECT_CREDENTIAL_ARGS="$env_args"
+  warn_missing_project_credential "$PROJECT_CREDENTIAL_ARGS" "$target_dir"
+  if jsonrpc_tool_call_failed "$response"; then
+    return 1
+  fi
+  return 0
+}
+
 # Write the agent identity to a discoverable file so shell tooling can find it.
 persist_agent_identity_file() {
   local root_dir="$1" agent_name="$2" target_dir="${3:-$1}"

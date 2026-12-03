@@ -132,10 +132,8 @@ if readiness_poll "${_HTTP_HOST}" "${_HTTP_PORT}" "/health/readiness" 3 0.5; the
   # Escape the project path for JSON
   _HUMAN_KEY_ESCAPED=$(json_escape_string "${TARGET_DIR}") || { log_err "Failed to escape project path"; exit 1; }
 
-  # ensure_project
-  if curl -fsS --connect-timeout 2 --max-time 5 --retry 0 -H "Content-Type: application/json" "${_AUTH_ARGS[@]}" \
-      -d "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"tools/call\",\"params\":{\"name\":\"ensure_project\",\"arguments\":{\"human_key\":${_HUMAN_KEY_ESCAPED}}}}" \
-      "${_URL}" >/dev/null 2>&1; then
+  # ensure_project; sets PROJECT_CREDENTIAL_ARGS for register_agent (see lib.sh)
+  if bootstrap_project_credential "${_URL}" "${_HUMAN_KEY_ESCAPED}" "${TARGET_DIR}" "${_AUTH_ARGS[@]}"; then
     log_ok "Ensured project on server"
   else
     log_warn "Failed to ensure project"
@@ -144,7 +142,7 @@ if readiness_poll "${_HTTP_HOST}" "${_HTTP_PORT}" "/health/readiness" 3 0.5; the
   # register_agent - DON'T pass a name, let server auto-generate adjective+noun name
   # Capture response to extract the generated name
   _REGISTER_RESPONSE=$(curl -sS --connect-timeout 2 --max-time 5 --retry 0 -H "Content-Type: application/json" "${_AUTH_ARGS[@]}" \
-      -d "{\"jsonrpc\":\"2.0\",\"id\":\"2\",\"method\":\"tools/call\",\"params\":{\"name\":\"register_agent\",\"arguments\":{\"project_key\":${_HUMAN_KEY_ESCAPED},\"program\":\"codex-cli\",\"model\":\"gpt-5-codex\",\"task_description\":\"setup\"}}}" \
+      -d "{\"jsonrpc\":\"2.0\",\"id\":\"2\",\"method\":\"tools/call\",\"params\":{\"name\":\"register_agent\",\"arguments\":{\"project_key\":${_HUMAN_KEY_ESCAPED},\"program\":\"codex-cli\",\"model\":\"gpt-5-codex\",\"task_description\":\"setup\"${PROJECT_CREDENTIAL_ARGS}}}}" \
       "${_URL}" 2>/dev/null || echo "")
 
   _REG_TOKEN=""
