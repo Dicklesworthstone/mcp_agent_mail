@@ -1025,18 +1025,23 @@ jsonrpc_tool_call_failed() {
   local response="$1"
   [[ -n "$response" ]] || return 0
   if command -v jq >/dev/null 2>&1; then
-    echo "$response" | jq -e '(.error != null) or (.result.isError == true)' >/dev/null 2>&1
-    return $?
+    local status=0
+    echo "$response" | jq -e '(.error != null) or (.result.isError == true)' >/dev/null 2>&1 || status=$?
+    # jq -e: 0 = expression true (failed call), 1 = false (success), >1 = not JSON (failed).
+    [[ $status -ne 1 ]]
+    return
   fi
   [[ "$response" == *'"isError":true'* || "$response" == *'"isError": true'* || "$response" == *'"error":'* ]]
 }
 
 # POST one ensure_project call; echoes the response body, or nothing on transport failure.
+# The generous --max-time matters: giving up after the server has created the
+# project would discard its one-time project_token.
 # Usage: ensure_project_request "$url" "$human_key_json" "$extra_arguments_fragment" [curl auth args...]
 ensure_project_request() {
   local url="$1" human_key_json="$2" extra="$3"
   shift 3
-  curl -fsS --connect-timeout 2 --max-time 5 --retry 0 -H "Content-Type: application/json" "$@" \
+  curl -fsS --connect-timeout 2 --max-time 30 --retry 0 -H "Content-Type: application/json" "$@" \
       -d "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"method\":\"tools/call\",\"params\":{\"name\":\"ensure_project\",\"arguments\":{\"human_key\":${human_key_json}${extra}}}}" \
       "$url" 2>/dev/null || true
 }

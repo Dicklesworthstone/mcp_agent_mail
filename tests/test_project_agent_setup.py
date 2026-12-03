@@ -1249,6 +1249,29 @@ echo "REGISTRATION_TOKEN=$(extract_registered_registration_token "$response")"
 '''
 
 
+@pytest.mark.skipif(not shutil.which("bash"), reason="installer helpers need bash")
+@pytest.mark.parametrize(
+    ("response", "failed"),
+    [
+        ('{"jsonrpc":"2.0","id":"1","result":{"content":[{"type":"text","text":"{}"}],"isError":false}}', False),
+        ('{"jsonrpc":"2.0","id":"1","result":{"content":[{"type":"text","text":"denied"}],"isError":true}}', True),
+        ('{"jsonrpc":"2.0","id":"1","error":{"code":-32602,"message":"bad"}}', True),
+        ("<html>proxy error</html>", True),
+        ("", True),
+    ],
+)
+def test_installer_detects_tool_errors_returned_with_http_200(response, failed):
+    """curl -f passes tool errors (HTTP 200, isError) and non-JSON bodies; the installer must not."""
+    lib = Path(__file__).resolve().parents[1] / "scripts" / "lib.sh"
+    done = subprocess.run(
+        ["bash", "-c", '. "$LIB"; if jsonrpc_tool_call_failed "$RESPONSE"; then echo failed; else echo ok; fi'],
+        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LIB": str(lib), "RESPONSE": response},
+        capture_output=True, text=True, timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.strip() == ("failed" if failed else "ok")
+
+
 @pytest.mark.skipif(not (shutil.which("bash") and shutil.which("curl")), reason="installer helpers need bash and curl")
 def test_installer_bootstrap_carries_project_credential_into_registration(tmp_path):
     """The integrate_*.sh bootstrap still registers an agent under project capabilities.
