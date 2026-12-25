@@ -12,6 +12,12 @@ Think of it as asynchronous email + directory + change-intent signaling for your
 
 Status: Maintenance mode. This Python implementation is superseded by the Rust rewrite and is no longer actively developed; new installs should use [mcp_agent_mail_rust](https://github.com/Dicklesworthstone/mcp_agent_mail_rust). The original design is captured in detail in `docs/planning/project_idea_and_guide.md` (start with the original prompt at the top of that file).
 
+### Companion skill
+
+The [agent-mail skill](https://jeffreys-skills.md/skills/agent-mail?utm_source=github&utm_campaign=mcp_agent_mail) on Jeffrey's Skills.md teaches Claude Code, Codex and other coding
+agents to coordinate through Agent Mail: file reservations, messages, inboxes and threads. It follows the Rust version.
+It needs a paid subscription; Agent Mail works without it.
+
 ## Why this exists
 
 Modern projects often run multiple coding agents at once (backend, frontend, scripts, infra). Without a shared coordination fabric, agents:
